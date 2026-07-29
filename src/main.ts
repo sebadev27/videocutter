@@ -11,34 +11,36 @@ import { formatTime, parseTime } from "./time";
 let video: VideoInfo | null = null;
 const segments: Segment[] = [];
 
-// Helper de acceso al DOM. `as T` porque sabemos que los IDs existen en el HTML.
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-
-window.addEventListener("DOMContentLoaded", () => {
-  $("#open-btn").addEventListener("click", onOpen);
-  $("#add-segment").addEventListener("submit", onAddSegment);
-});
+// Los módulos ES (`<script type="module">`) se ejecutan tras parsear el DOM,
+// así que NO hace falta esperar a `DOMContentLoaded`: los elementos ya existen.
+// Registramos los listeners directamente, con guardas por si faltara alguno.
+const openBtn = document.getElementById("open-btn");
+const addForm = document.getElementById("add-segment");
+openBtn?.addEventListener("click", () => void onOpen());
+addForm?.addEventListener("submit", onAddSegment);
 
 async function onOpen(): Promise<void> {
-  const selected = await open({
-    multiple: false,
-    filters: [
-      {
-        name: "Video",
-        extensions: ["mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m4v", "wmv", "mpg", "mpeg"],
-      },
-    ],
-  });
-  if (!selected) return;
-
-  const path = String(selected);
   showLoading(true);
   hideError();
   try {
+    const selected = await open({
+      multiple: false,
+      filters: [
+        {
+          name: "Video",
+          extensions: ["mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m4v", "wmv", "mpg", "mpeg"],
+        },
+      ],
+    });
+    if (!selected) {
+      showLoading(false);
+      return;
+    }
+    const path = String(selected);
     video = await analyzeVideo(path);
     renderInfo();
-    $("#segment-form").classList.remove("hidden");
-    $("#segments-section").classList.remove("hidden");
+    setHidden("segment-form", false);
+    setHidden("segments-section", false);
   } catch (e) {
     showError(String(e));
     resetAfterError();
@@ -49,20 +51,22 @@ async function onOpen(): Promise<void> {
 
 function renderInfo(): void {
   if (!video) return;
-  $("#filename").textContent = video.path.split(/[\\/]/).pop() || video.path;
-  $("#duration").textContent = formatTime(video.duration_ms);
-  $("#container").textContent = video.container || "—";
-  $("#keyframes").textContent = String(video.keyframes_ms.length);
-  $("#info").classList.remove("hidden");
+  setText("filename", video.path.split(/[\\/]/).pop() || video.path);
+  setText("duration", formatTime(video.duration_ms));
+  setText("container", video.container || "—");
+  setText("keyframes", String(video.keyframes_ms.length));
+  setHidden("info", false);
 
-  const streamsEl = $("#streams");
-  streamsEl.innerHTML = "";
-  for (const s of video.streams) {
-    const chip = document.createElement("span");
-    chip.className = `chip ${s.codec_type}`;
-    const lang = s.language ? ` [${s.language}]` : "";
-    chip.textContent = `${s.codec_type}: ${s.codec_name}${lang}`;
-    streamsEl.appendChild(chip);
+  const streamsEl = document.getElementById("streams");
+  if (streamsEl) {
+    streamsEl.innerHTML = "";
+    for (const s of video.streams) {
+      const chip = document.createElement("span");
+      chip.className = `chip ${s.codec_type}`;
+      const lang = s.language ? ` [${s.language}]` : "";
+      chip.textContent = `${s.codec_type}: ${s.codec_name}${lang}`;
+      streamsEl.appendChild(chip);
+    }
   }
 }
 
@@ -101,9 +105,10 @@ function onAddSegment(ev: SubmitEvent): void {
 }
 
 function renderSegments(): void {
-  const list = $("#segment-list");
+  const list = document.getElementById("segment-list");
+  if (!list) return;
   list.innerHTML = "";
-  $("#seg-count").textContent = String(segments.length);
+  setText("seg-count", String(segments.length));
 
   segments.forEach((seg, i) => {
     const li = document.createElement("li");
@@ -139,38 +144,45 @@ function showNearestKeyframe(startMs: number, endMs: number): void {
   if (!video || video.keyframes_ms.length === 0) return;
   const beforeStart = video.keyframes_ms.filter((k) => k <= startMs).pop() ?? 0;
   const afterEnd = video.keyframes_ms.find((k) => k >= endMs) ?? video.keyframes_ms[video.keyframes_ms.length - 1];
-  const hint = $("#nearest-kf");
+  const hint = document.getElementById("nearest-kf");
+  if (!hint) return;
   hint.textContent = `Sin recodificar se cortaría entre keyframes: ${formatTime(beforeStart)} → ${formatTime(afterEnd)} ` +
     `(precisión exacta solo en esos puntos).`;
   hint.classList.remove("hidden");
 }
 
+// Helpers null-safe: si un elemento faltara (p.ej. por cache stale del webview),
+// no rompen el flujo. `classList.toggle("hidden", hide)` añade/quita la clase.
+function setHidden(id: string, hide: boolean): void {
+  document.getElementById(id)?.classList.toggle("hidden", hide);
+}
+function setText(id: string, text: string): void {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
 function showLoading(on: boolean): void {
-  const el = $("#loading");
-  if (on) el.classList.remove("hidden");
-  else el.classList.add("hidden");
+  setHidden("loading", !on);
 }
 
 function showError(msg: string): void {
-  const el = $("#error");
-  el.textContent = msg;
-  el.classList.remove("hidden");
+  setText("error", msg);
+  setHidden("error", false);
 }
 function hideError(): void {
-  $("#error").classList.add("hidden");
+  setHidden("error", true);
 }
 function showFormError(msg: string): void {
-  const el = $("#form-error");
-  el.textContent = msg;
-  el.classList.remove("hidden");
+  setText("form-error", msg);
+  setHidden("form-error", false);
 }
 function hideFormError(): void {
-  $("#form-error").classList.add("hidden");
+  setHidden("form-error", true);
 }
 
 function resetAfterError(): void {
   video = null;
-  $("#info").classList.add("hidden");
-  $("#segment-form").classList.add("hidden");
-  $("#segments-section").classList.add("hidden");
+  setHidden("info", true);
+  setHidden("segment-form", true);
+  setHidden("segments-section", true);
 }
