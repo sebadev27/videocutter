@@ -29,7 +29,7 @@ pub fn run() {
         // `generate_handler!` registra todos los comandos invocables desde JS.
         .invoke_handler(tauri::generate_handler![
             commands::ffprobe::analyze_video,
-            commands::jobs::enqueue_cut,
+            commands::jobs::cut_segments,
             commands::player::player_status,
         ])
         .run(tauri::generate_context!())

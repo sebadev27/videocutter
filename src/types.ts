@@ -22,3 +22,20 @@ export interface Segment {
   end_ms: number;
   label: string | null;
 }
+
+/** Payload del evento "cut-error" emitido por el worker de Rust. */
+export interface CutErrorEvent {
+  output: string;
+  error: string;
+}
+
+/** Estado de un segmento durante el corte. */
+export type CutStatus = "pending" | "running" | "done" | "error";
+
+/** Fila de la lista de segmentos con estado de corte asociado. */
+export interface SegmentRow {
+  segment: Segment;
+  output?: string;
+  status: CutStatus;
+  error?: string;
+}

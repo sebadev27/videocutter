@@ -142,6 +142,16 @@ button.secondary:hover { background: #f3f4f6; }
 .seg-item .lbl { color: #4f46e5; font-size: 13px; flex: 1; }
 .seg-item .del { padding: 4px 10px; }
 
+.seg-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.seg-header h2 { margin: 0; }
+.seg-header button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.status { font-size: 12px; padding: 4px 10px; border-radius: 999px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.status-pending { background: #f3f4f6; color: #6b7280; }
+.status-running { background: #eef2ff; color: #4338ca; }
+.status-done { background: #ecfdf5; color: #065f46; }
+.status-error { background: #fef2f2; color: #b91c1c; }
+
 #open-btn { font-weight: 600; }
 
 @media (prefers-color-scheme: dark) {
@@ -156,5 +166,9 @@ button.secondary:hover { background: #f3f4f6; }
   .error { background: #2a1010; border-color: #5c1c1c; color: #fca5a5; }
   .label, .hint, .filename, .seg-item .dur { color: #9ca3af; }
   .seg-item .lbl { color: #a5b4fc; }
+  .status-pending { background: #2a2b2e; color: #9ca3af; }
+  .status-running { background: #1e293b; color: #c7d2fe; }
+  .status-done { background: #0f2a22; color: #6ee7b7; }
+  .status-error { background: #2a1010; color: #fca5a5; }
   input:focus { border-color: #818cf8; }
 }

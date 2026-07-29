@@ -1,17 +1,20 @@
 // === jobs/queue.rs: cola secuencial de trabajos de corte ===
 //
-// CONCEPTO RUST: concurrencia segura con `Mutex`.
-// Un `Mutex<T>` garantiza acceso exclusivo al dato que envuelve: solo un hilo
-// puede tener el `lock()` a la vez. Aquí lo usaremos para que la cola pueda ser
-// compartida entre el hilo que recibe comandos del frontend y el worker que
-// procesa los cortes de uno en uno.
-//
-// (Stub para la Fase 3.)
+// CONCEPTO RUST: `Arc<T>` para compartir entre hilos.
+// `Arc<Mutex<VecDeque<CutJob>>>` combina:
+//   - `Arc`: referencia contada (propietario compartido). Varios hilos pueden
+//     tener un `Arc` y todos apuntan al mismo dato. Se clona barato (solo
+//     incrementa el contador).
+//   - `Mutex`: acceso exclusivo (solo un hilo lockea a la vez).
+//   - `VecDeque`: cola doble-ended; usamos `push_back`/`pop_front` (FIFO).
+// Así un worker puede clonar la cola y drenarla mientras el comando de entrada
+// sigue encolando nuevos jobs sin bloquearse.
 
-use crate::error::AppResult;
-use crate::models::Segment;
-use crate::models::ExportProfile;
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{ExportProfile, Segment};
 
 /// Un trabajo de corte individual.
 #[derive(Debug, Clone)]
@@ -26,7 +29,16 @@ pub struct CutJob {
 /// para máxima estabilidad.
 #[derive(Default)]
 pub struct JobQueue {
-    inner: Mutex<Vec<CutJob>>,
+    inner: Arc<Mutex<VecDeque<CutJob>>>,
+}
+
+impl Clone for JobQueue {
+    /// Clona el `Arc` (barato): ambos clones apuntan a la MISMA cola subyacente.
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl JobQueue {
@@ -34,14 +46,18 @@ impl JobQueue {
         Self::default()
     }
 
+    /// Añade un trabajo al final. Bloquea el mutex brevemente.
     pub fn enqueue(&self, job: CutJob) -> AppResult<()> {
-        // `lock()` devuelve un `Result` (puede envenenarse si un hilo pánico
-        // mientras lo tenía). Lo manejamos con `?`.
         let mut q = self.inner.lock().map_err(|e| {
-            crate::error::AppError::Other(format!("Mutex envenenado: {e}"))
+            AppError::Other(format!("Mutex envenenado: {e}"))
         })?;
-        q.push(job);
+        q.push_back(job);
         Ok(())
+    }
+
+    /// Extrae el primer trabajo (FIFO). Devuelve `None` si la cola está vacía.
+    pub fn pop(&self) -> Option<CutJob> {
+        self.inner.lock().ok().and_then(|mut q| q.pop_front())
     }
 
     pub fn len(&self) -> usize {
