@@ -22,7 +22,7 @@ pub async fn analyze_video(app: tauri::AppHandle, path: String) -> AppResult<Vid
 /// 1) Empaquetado en `resource_dir()` (release).
 /// 2) Carpeta de desarrollo (baked con `env!` al compilar).
 /// 3) Fallback al nombre `ffprobe` (buscado en PATH).
-fn resolve_ffprobe(app: &tauri::AppHandle) -> String {
+pub(crate) fn resolve_ffprobe(app: &tauri::AppHandle) -> String {
     // 1) Release: dentro del bundle, los resources se copian a resource_dir().
     if let Ok(rd) = app.path().resource_dir() {
         for cand in [rd.join("ffprobe.exe"), rd.join("resources").join("ffprobe.exe")] {

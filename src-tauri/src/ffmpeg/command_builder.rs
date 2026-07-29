@@ -7,6 +7,7 @@
 //
 // (Implementación real en la Fase 3.)
 
+use crate::ffmpeg::compat::{Action, CompatReport};
 use crate::models::{ExportProfile, Segment};
 
 /// Devuelve los argumentos CLI de ffmpeg para cortar `segment` según `profile`.
@@ -75,6 +76,53 @@ pub fn build_cut_args(
     args
 }
 
+/// Construye argumentos para **cortar + reenvolver** a la vez: igual que
+/// `build_cut_args` pero, en vez de `-c copy` global, aplica los codecs por
+/// stream del `CompatReport`. Se usa cuando se corta un segmento y se cambia
+/// de contenedor con streams incompatibles (p.ej. MKV+h264+vorbis → MP4:
+/// copiar video, recodificar audio a AAC dentro del corte).
+pub fn build_cut_remux_args(
+    input: &str,
+    output: &str,
+    segment: &Segment,
+    report: &CompatReport,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".into(),
+        "-ss".into(),
+        secs_from_ms(segment.start_ms),
+        "-to".into(),
+        secs_from_ms(segment.end_ms),
+        "-i".into(),
+        input.into(),
+    ];
+
+    // Mapea solo los streams no-Drop.
+    for (idx, action) in &report.actions {
+        if !matches!(action, Action::Drop) {
+            args.push("-map".into());
+            args.push(format!("0:{idx}"));
+        }
+    }
+
+    if report.all_copy {
+        args.push("-c".into());
+        args.push("copy".into());
+    } else {
+        for (idx, action) in &report.actions {
+            if let Some(codec) = action.codec_arg() {
+                args.push(format!("-c:{idx}").into());
+                args.push(codec.into());
+            }
+        }
+    }
+
+    args.push("-avoid_negative_ts".into());
+    args.push("make_zero".into());
+    args.push(output.into());
+    args
+}
+
 /// Convierte milisegundos a "HH:MM:SS.mmm" que entiende ffmpeg.
 fn secs_from_ms(ms: u64) -> String {
     let total_s = ms / 1000;
@@ -85,13 +133,28 @@ fn secs_from_ms(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms_part:03}")
 }
 
-/// Construye la ruta de salida automática para un segmento.
-/// Reglas: mismo directorio y extensión que el input; nombre
-/// `<stem>_<label|segN>.<ext>`. El label se sanea (solo alfanum, _ y -).
+/// Construye la ruta de salida automática para un segmento, preservando
+/// la extensión del input. Delega en `build_output_path_with_ext`.
 pub fn build_output_path(input: &str, segment: &Segment, index: usize) -> String {
+    let ext = std::path::Path::new(input)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4")
+        .to_string();
+    build_output_path_with_ext(input, segment, index, &ext)
+}
+
+/// Igual que `build_output_path` pero permite forzar la extensión de salida
+/// (`ext` sin punto). Útil cuando el contenedor destino difiere del de origen
+/// (p.ej. cortar un MKV y entregar MP4 recortado).
+pub fn build_output_path_with_ext(
+    input: &str,
+    segment: &Segment,
+    index: usize,
+    ext: &str,
+) -> String {
     let path = std::path::Path::new(input);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
 
     let suffix = match &segment.label {
@@ -99,6 +162,17 @@ pub fn build_output_path(input: &str, segment: &Segment, index: usize) -> String
         _ => format!("seg{}", index + 1),
     };
     let name = format!("{stem}_{suffix}.{ext}");
+    parent.join(name).to_string_lossy().into_owned()
+}
+
+/// Construye la ruta de salida para un remux: mismo directorio y stem que el
+/// input, con la extensión del contenedor destino (`target_ext`, sin punto).
+/// Ej: "C:/v/peli.mkv" + "mp4" → "C:/v/peli.mp4".
+pub fn build_remux_output_path(input: &str, target_ext: &str) -> String {
+    let path = std::path::Path::new(input);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let name = format!("{stem}.{target_ext}");
     parent.join(name).to_string_lossy().into_owned()
 }
 
@@ -115,6 +189,41 @@ fn sanitize_label(label: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Construye los argumentos de ffmpeg para reenvolver (remux) `input` a
+/// `output` según un `CompatReport`. Mapea solo los streams no-Drop y aplica
+/// el codec por stream individual con `-c:<index>` (más verboso pero 100%
+/// correcto sin necesidad de agrupar por tipo). Si todo es `Copy` (remux
+/// puro), usa `-c copy` global (ultrarrápido).
+pub fn build_remux_args(input: &str, output: &str, report: &CompatReport) -> Vec<String> {
+    let mut args = vec!["-y".into(), "-i".into(), input.into()];
+
+    // `-map 0:<index>` por cada stream no-Drop (preserva el orden del original).
+    for (idx, action) in &report.actions {
+        if !matches!(action, Action::Drop) {
+            args.push("-map".into());
+            args.push(format!("0:{idx}"));
+        }
+    }
+
+    if report.all_copy {
+        // Remux puro: copiar todos los streams mapeados.
+        args.push("-c".into());
+        args.push("copy".into());
+    } else {
+        // Caso mixto: codec por stream individual. `-c:<index> <codec>`.
+        // Permite copiar el video y transcodificar solo audio/subs.
+        for (idx, action) in &report.actions {
+            if let Some(codec) = action.codec_arg() {
+                args.push(format!("-c:{idx}").into());
+                args.push(codec.into());
+            }
+        }
+    }
+
+    args.push(output.into());
+    args
 }
 
 #[cfg(test)]
@@ -197,5 +306,45 @@ mod tests {
     fn build_output_path_preserva_extension() {
         let out = build_output_path("video.mkv", &seg(0, 500), 0);
         assert!(out.ends_with(".mkv"), "got: {out}");
+    }
+
+    #[test]
+    fn build_remux_args_all_copy_usa_c_copy_global() {
+        use crate::ffmpeg::compat::Action;
+        let report = CompatReport {
+            actions: vec![(0, Action::Copy), (1, Action::Copy)],
+            needs_video_reencode: false,
+            all_copy: true,
+        };
+        let args = build_remux_args("in.mkv", "out.mp4", &report);
+        // Debe mapear ambos streams y usar `-c copy` global.
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:0"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:1"));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
+        // No debe haber `-c:0` individual cuando todo es copy.
+        assert!(!args.iter().any(|a| a == "-c:0"));
+    }
+
+    #[test]
+    fn build_remux_args_mixto_codigos_por_stream() {
+        use crate::ffmpeg::compat::Action;
+        // Video copy (0), audio transcode aac (1), sub mov_text (2), sub drop (3).
+        let report = CompatReport {
+            actions: vec![
+                (0, Action::Copy),
+                (1, Action::Transcode("aac")),
+                (2, Action::Transcode("mov_text")),
+                (3, Action::Drop),
+            ],
+            needs_video_reencode: false,
+            all_copy: false,
+        };
+        let args = build_remux_args("in.mkv", "out.mp4", &report);
+        // El stream dropeado (3) no se mapea.
+        assert!(!args.windows(2).any(|w| w[1] == "0:3"));
+        // Codecs individuales por stream.
+        assert!(args.windows(2).any(|w| w[0] == "-c:0" && w[1] == "copy"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:1" && w[1] == "aac"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:2" && w[1] == "mov_text"));
     }
 }

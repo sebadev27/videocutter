@@ -30,6 +30,21 @@
         </div>
       </section>
 
+      <section id="convert-bar" class="hidden">
+        <div class="convert-row">
+          <label>Contenedor de salida
+            <select id="container-select">
+              <option value="">Mismo que el original</option>
+              <option value="mp4">MP4</option>
+              <option value="mkv">MKV</option>
+              <option value="ts">TS</option>
+            </select>
+          </label>
+          <button id="convert-btn" type="button" disabled>Convertir todo</button>
+          <span id="convert-status" class="hint hidden"></span>
+        </div>
+      </section>
+
       <section id="segment-form" class="hidden">
         <h2>Nuevo segmento</h2>
         <form id="add-segment">
@@ -51,9 +66,23 @@
       <section id="segments-section" class="hidden">
         <div class="seg-header">
           <h2>Segmentos (<span id="seg-count">0</span>)</h2>
-          <button id="cut-btn" type="button" disabled>Cortar (sin recodificar)</button>
+          <button id="cut-btn" type="button" disabled>Cortar</button>
         </div>
         <ul id="segment-list"></ul>
+      </section>
+
+      <!-- Modal de preview de conversión -->
+      <section id="preview-modal" class="modal hidden">
+        <div class="modal-card">
+          <h2>Preview de conversión</h2>
+          <p id="preview-output" class="hint"></p>
+          <p id="preview-warning" class="error hidden"></p>
+          <ul id="preview-streams"></ul>
+          <div class="modal-actions">
+            <button id="preview-cancel" class="secondary" type="button">Cancelar</button>
+            <button id="preview-confirm" type="button">Proceder</button>
+          </div>
+        </div>
       </section>
     </main>
   </body>

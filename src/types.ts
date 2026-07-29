@@ -1,4 +1,4 @@
-// Tipos TypeScript que espejan los structs de Rust (models/).
+// Tipos TypeScript que espejan los structs de Rust (models/ + commands/convert.rs).
 // Mantenerlos sincronizados es importante: Tauri serializa el JSON entre
 // Rust y JS, y estos tipos dan autocompletado y seguridad en el frontend.
 
@@ -38,4 +38,20 @@ export interface SegmentRow {
   output?: string;
   status: CutStatus;
   error?: string;
+}
+
+/** Vista de un stream en el preview de remux (espejo de commands/convert.rs). */
+export interface StreamActionView {
+  index: number;
+  codec_type: string;
+  codec_name: string;
+  action: string; // "copy" | "transcode:<codec>" | "drop"
+}
+
+/** Preview de un remux: ruta de salida + acciones por stream + banderas. */
+export interface RemuxPreview {
+  output_path: string;
+  all_copy: boolean;
+  needs_video_reencode: boolean;
+  streams: StreamActionView[];
 }

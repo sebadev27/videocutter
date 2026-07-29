@@ -1,35 +1,54 @@
-// === jobs/queue.rs: cola secuencial de trabajos de corte ===
+// === jobs/queue.rs: cola secuencial de trabajos (corte o remux) ===
 //
-// CONCEPTO RUST: `Arc<T>` para compartir entre hilos.
-// `Arc<Mutex<VecDeque<CutJob>>>` combina:
-//   - `Arc`: referencia contada (propietario compartido). Varios hilos pueden
-//     tener un `Arc` y todos apuntan al mismo dato. Se clona barato (solo
-//     incrementa el contador).
-//   - `Mutex`: acceso exclusivo (solo un hilo lockea a la vez).
-//   - `VecDeque`: cola doble-ended; usamos `push_back`/`pop_front` (FIFO).
-// Así un worker puede clonar la cola y drenarla mientras el comando de entrada
-// sigue encolando nuevos jobs sin bloquearse.
+// CONCEPTO RUST: `Arc<T>` para compartir entre hilos + `enum` con datos.
+// `Arc<Mutex<VecDeque<Job>>>` permite que el comando de entrada (que encola)
+// y el worker de fondo (que desencola) compartan la misma cola sin copiarla.
+// El enum `Job` discrimina entre cortar un segmento y reenvolver (remux) un
+// archivo completo; el worker hace `match` sobre la variante para construir
+// los argumentos adecuados.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{AppError, AppResult};
+use crate::ffmpeg::compat::CompatReport;
 use crate::models::{ExportProfile, Segment};
 
-/// Un trabajo de corte individual.
+/// Trabajo de procesamiento. Cada variante lleva todo lo que el worker
+/// necesita para ejecutar sin volver a consultar al frontend.
 #[derive(Debug, Clone)]
-pub struct CutJob {
-    pub input: String,
-    pub output: String,
-    pub segment: Segment,
-    pub profile: ExportProfile,
+pub enum Job {
+    /// Cortar un segmento. `report` es Some cuando se cambia de contenedor con
+    /// streams incompatibles (corte+remux); None para un corte `-c copy` puro.
+    Cut {
+        input: String,
+        output: String,
+        segment: Segment,
+        profile: ExportProfile,
+        report: Option<CompatReport>,
+    },
+    /// Reenvolver (remux) un archivo completo a otro contenedor.
+    Remux {
+        input: String,
+        output: String,
+        report: CompatReport,
+    },
+}
+
+impl Job {
+    /// Ruta de salida del trabajo (para notificar al frontend cuál terminó).
+    pub fn output(&self) -> &str {
+        match self {
+            Job::Cut { output, .. } | Job::Remux { output, .. } => output,
+        }
+    }
 }
 
 /// Cola de trabajos. Se procesan de forma secuencial (un ffmpeg a la vez)
 /// para máxima estabilidad.
 #[derive(Default)]
 pub struct JobQueue {
-    inner: Arc<Mutex<VecDeque<CutJob>>>,
+    inner: Arc<Mutex<VecDeque<Job>>>,
 }
 
 impl Clone for JobQueue {
@@ -47,7 +66,7 @@ impl JobQueue {
     }
 
     /// Añade un trabajo al final. Bloquea el mutex brevemente.
-    pub fn enqueue(&self, job: CutJob) -> AppResult<()> {
+    pub fn enqueue(&self, job: Job) -> AppResult<()> {
         let mut q = self.inner.lock().map_err(|e| {
             AppError::Other(format!("Mutex envenenado: {e}"))
         })?;
@@ -56,7 +75,7 @@ impl JobQueue {
     }
 
     /// Extrae el primer trabajo (FIFO). Devuelve `None` si la cola está vacía.
-    pub fn pop(&self) -> Option<CutJob> {
+    pub fn pop(&self) -> Option<Job> {
         self.inner.lock().ok().and_then(|mut q| q.pop_front())
     }
 

@@ -30,6 +30,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::ffprobe::analyze_video,
             commands::jobs::cut_segments,
+            commands::convert::remux_preview,
+            commands::convert::remux_run,
             commands::player::player_status,
         ])
         .run(tauri::generate_context!())

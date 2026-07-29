@@ -4,24 +4,46 @@
 
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { analyzeVideo, cutSegments } from "./ipc";
-import type { CutErrorEvent, SegmentRow, VideoInfo } from "./types";
+import { analyzeVideo, cutSegments, remuxPreview, remuxRun } from "./ipc";
+import type { CutErrorEvent, RemuxPreview, SegmentRow, VideoInfo } from "./types";
 import { formatTime, parseTime } from "./time";
 
 // Estado de la app.
 let video: VideoInfo | null = null;
 const rows: SegmentRow[] = [];
 
+// Acción pendiente de confirmar tras el modal de preview.
+let pendingAction: (() => Promise<void>) | null = null;
+// Ruta de salida del "Convertir todo" (para casar el evento cut-done).
+let convertOutput: string | null = null;
+
 // Los módulos ES se ejecutan tras parsear el DOM: los elementos ya existen.
 const openBtn = document.getElementById("open-btn");
 const addForm = document.getElementById("add-segment");
 const cutBtn = document.getElementById("cut-btn") as HTMLButtonElement | null;
+const convertBtn = document.getElementById("convert-btn") as HTMLButtonElement | null;
+const containerSelect = document.getElementById("container-select") as HTMLSelectElement | null;
 openBtn?.addEventListener("click", () => void onOpen());
 addForm?.addEventListener("submit", onAddSegment);
 cutBtn?.addEventListener("click", () => void onCut());
+convertBtn?.addEventListener("click", () => void onConvert());
+
+// Modal de preview.
+document.getElementById("preview-cancel")?.addEventListener("click", () => closePreviewModal());
+document.getElementById("preview-confirm")?.addEventListener("click", () => {
+  const action = pendingAction;
+  closePreviewModal();
+  if (action) void action();
+});
 
 // Listeners de eventos del worker de Rust (se registran una vez al cargar).
 void listen<string>("cut-done", (ev) => {
+  if (ev.payload === convertOutput && convertOutput) {
+    setConvertStatus(`✓ ${shortName(convertOutput)}`, false);
+    convertOutput = null;
+    if (convertBtn) convertBtn.disabled = false;
+    return;
+  }
   const row = rows.find((r) => r.output === ev.payload);
   if (row) {
     row.status = "done";
@@ -31,6 +53,12 @@ void listen<string>("cut-done", (ev) => {
   maybeReenableCut();
 });
 void listen<CutErrorEvent>("cut-error", (ev) => {
+  if (ev.payload.output === convertOutput && convertOutput) {
+    setConvertStatus(`✗ ${ev.payload.error}`, true);
+    convertOutput = null;
+    if (convertBtn) convertBtn.disabled = false;
+    return;
+  }
   const row = rows.find((r) => r.output === ev.payload.output);
   if (row) {
     row.status = "error";
@@ -59,12 +87,16 @@ async function onOpen(): Promise<void> {
     }
     const path = String(selected);
     video = await analyzeVideo(path);
-    // Reinicia la lista de segmentos al cargar un video nuevo.
     rows.length = 0;
+    convertOutput = null;
     renderInfo();
     renderSegments();
     setHidden("segment-form", false);
     setHidden("segments-section", false);
+    setHidden("convert-bar", false);
+    if (containerSelect) containerSelect.value = "";
+    setConvertStatus("", false);
+    if (convertBtn) convertBtn.disabled = false;
   } catch (e) {
     showError(String(e));
     resetAfterError();
@@ -127,11 +159,46 @@ function onAddSegment(ev: SubmitEvent): void {
   (document.getElementById("start") as HTMLInputElement).focus();
 }
 
+/** Contenedor seleccionado (null = "Mismo"). */
+function getContainer(): string | null {
+  const v = containerSelect?.value ?? "";
+  return v ? v : null;
+}
+
+/** Extensión del input (sin punto). */
+function inputExt(): string {
+  if (!video) return "";
+  const parts = video.path.split(".");
+  return parts.length > 1 ? (parts.pop() || "").toLowerCase() : "";
+}
+
 async function onCut(): Promise<void> {
   if (!video || rows.length === 0) return;
   hideError();
+  const container = getContainer();
 
-  // Resetea estados previos y deshabilita el botón.
+  // Si cambia el contenedor y hay streams incompatibles, mostramos preview.
+  if (container && container !== inputExt()) {
+    try {
+      const preview = await remuxPreview(video.path, container);
+      if (!preview.all_copy) {
+        showPreviewModal(
+          preview,
+          () => doCut(container),
+          "Cortar segmentos con conversión de contenedor"
+        );
+        return;
+      }
+    } catch (e) {
+      showError(String(e));
+      return;
+    }
+  }
+  await doCut(container);
+}
+
+async function doCut(container: string | null): Promise<void> {
+  if (!video || rows.length === 0) return;
   for (const r of rows) {
     r.status = "pending";
     r.error = undefined;
@@ -141,13 +208,12 @@ async function onCut(): Promise<void> {
     cutBtn.textContent = "Cortando…";
   }
   renderSegments();
-
   try {
     const outputs = await cutSegments(
       video.path,
-      rows.map((r) => r.segment)
+      rows.map((r) => r.segment),
+      container
     );
-    // Asocia cada salida a su fila y marca "running" hasta que llegue el evento.
     outputs.forEach((o, i) => {
       if (rows[i]) {
         rows[i].output = o;
@@ -159,17 +225,103 @@ async function onCut(): Promise<void> {
     showError(String(e));
     if (cutBtn) {
       cutBtn.disabled = false;
-      cutBtn.textContent = "Cortar (sin recodificar)";
+      cutBtn.textContent = "Cortar";
     }
   }
 }
 
+async function onConvert(): Promise<void> {
+  if (!video) return;
+  hideError();
+  const container = getContainer();
+  if (!container) {
+    showError("Elige un contenedor de salida distinto a 'Mismo'.");
+    return;
+  }
+  if (container === inputExt()) {
+    showError(`El contenedor elegido (${container}) coincide con el original.`);
+    return;
+  }
+  try {
+    const preview = await remuxPreview(video.path, container);
+    showPreviewModal(preview, () => doConvert(container), "Convertir contenedor");
+  } catch (e) {
+    showError(String(e));
+  }
+}
+
+async function doConvert(container: string): Promise<void> {
+  if (!video) return;
+  if (convertBtn) convertBtn.disabled = true;
+  setConvertStatus("Convirtiendo…", false);
+  try {
+    convertOutput = await remuxRun(video.path, container);
+  } catch (e) {
+    setConvertStatus(`✗ ${String(e)}`, true);
+    if (convertBtn) convertBtn.disabled = false;
+    convertOutput = null;
+  }
+}
+
+// --- Modal de preview --------------------------------------------------------
+
+function showPreviewModal(
+  preview: RemuxPreview,
+  onConfirm: () => Promise<void>,
+  _title: string
+): void {
+  pendingAction = onConfirm;
+  setText("preview-output", `Salida: ${preview.output_path}`);
+
+  const warn = document.getElementById("preview-warning");
+  if (warn) {
+    if (preview.needs_video_reencode) {
+      warn.textContent = "⚠ El video se recodificará (lento). Los streams de audio/subs compatibles se copian.";
+      warn.classList.remove("hidden");
+    } else if (!preview.all_copy) {
+      warn.textContent = "Algunos streams se transcodificarán (audio/subs, rápido).";
+      warn.classList.remove("hidden");
+    } else {
+      warn.classList.add("hidden");
+    }
+  }
+
+  const list = document.getElementById("preview-streams");
+  if (list) {
+    list.innerHTML = "";
+    for (const s of preview.streams) {
+      const li = document.createElement("li");
+      const head = document.createElement("span");
+      head.textContent = `${s.codec_type}/${s.codec_name}`;
+      const act = document.createElement("span");
+      act.className = `act ${actionClass(s.action)}`;
+      act.textContent = `→ ${s.action}`;
+      li.append(head, act);
+      list.appendChild(li);
+    }
+  }
+  document.getElementById("preview-modal")?.classList.remove("hidden");
+}
+
+function closePreviewModal(): void {
+  document.getElementById("preview-modal")?.classList.add("hidden");
+  pendingAction = null;
+}
+
+function actionClass(action: string): string {
+  if (action === "copy") return "copy";
+  if (action === "drop") return "drop";
+  if (action.startsWith("transcode")) return "transcode";
+  return "";
+}
+
+// --- Estado de segmentos -----------------------------------------------------
+
 function maybeReenableCut(): void {
-  // Si ninguna fila está pendiente o corriendo, el trabajo terminó.
   const busy = rows.some((r) => r.status === "pending" || r.status === "running");
   if (!busy && cutBtn) {
-    cutBtn.disabled = false;
-    cutBtn.textContent = "Cortar (sin recodificar)";
+    cutBtn.disabled = rows.length === 0;
+    cutBtn.textContent = "Cortar";
   }
 }
 
@@ -179,7 +331,6 @@ function renderSegments(): void {
   list.innerHTML = "";
   setText("seg-count", String(rows.length));
 
-  // Botón Cortar habilitado solo si hay filas y ninguna en proceso.
   const busy = rows.some((r) => r.status === "running");
   if (cutBtn && !busy) {
     cutBtn.disabled = rows.length === 0;
@@ -240,6 +391,14 @@ function shortName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
+function setConvertStatus(msg: string, isError: boolean): void {
+  const el = document.getElementById("convert-status");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle("hidden", !msg);
+  el.classList.toggle("error", isError && msg.startsWith("✗"));
+}
+
 function showNearestKeyframe(startMs: number, endMs: number): void {
   if (!video || video.keyframes_ms.length === 0) return;
   const beforeStart = video.keyframes_ms.filter((k) => k <= startMs).pop() ?? 0;
@@ -284,4 +443,5 @@ function resetAfterError(): void {
   setHidden("info", true);
   setHidden("segment-form", true);
   setHidden("segments-section", true);
+  setHidden("convert-bar", true);
 }
