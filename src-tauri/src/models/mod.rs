@@ -13,4 +13,4 @@ pub mod video;
 // en lugar del camino largo `models::video::VideoInfo`.
 pub use profile::ExportProfile;
 pub use segment::Segment;
-pub use video::VideoInfo;
+pub use video::{StreamInfo, VideoInfo};
