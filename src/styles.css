@@ -142,9 +142,15 @@ button.secondary:hover { background: #f3f4f6; }
 .seg-item .lbl { color: #4f46e5; font-size: 13px; flex: 1; }
 .seg-item .del { padding: 4px 10px; }
 
-.seg-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.seg-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .seg-header h2 { margin: 0; }
 .seg-header button:disabled { opacity: 0.5; cursor: not-allowed; }
+.seg-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.container-label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.04em; }
+.container-label select { text-transform: none; letter-spacing: 0; }
+#container-hint { font-size: 12px; }
+
+.remux-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 
 .status { font-size: 12px; padding: 4px 10px; border-radius: 999px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .status-pending { background: #f3f4f6; color: #6b7280; }
@@ -152,14 +158,9 @@ button.secondary:hover { background: #f3f4f6; }
 .status-done { background: #ecfdf5; color: #065f46; }
 .status-error { background: #fef2f2; color: #b91c1c; }
 
-/* Barra de conversión */
-#convert-bar { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px 18px; }
-.convert-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.convert-row label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #6b7280; }
+/* Selector de contenedor (en cabecera de segmentos) y modal */
 select { font-family: inherit; font-size: 14px; border-radius: 8px; border: 1px solid #d1d5db; padding: 6px 10px; background: #fff; color: inherit; outline: none; }
 select:focus { border-color: #6366f1; }
-
-/* Modal de preview */
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 50; }
 .modal-card { background: #fff; border-radius: 14px; padding: 22px 24px; max-width: 520px; width: calc(100% - 32px); box-shadow: 0 20px 50px rgba(0,0,0,0.3); }
 .modal-card h2 { margin: 0 0 12px; }
@@ -172,7 +173,6 @@ select:focus { border-color: #6366f1; }
 #preview-streams .act.drop { color: #b91c1c; }
 
 @media (prefers-color-scheme: dark) {
-  #convert-bar { background: #242528; border-color: #34363b; }
   select { background: #2a2b2e; color: #e5e7eb; border-color: #3a3b3f; }
   .modal-card { background: #242528; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
 }

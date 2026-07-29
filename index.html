@@ -28,19 +28,8 @@
           <span class="label">Pistas</span>
           <div id="streams" class="streams"></div>
         </div>
-      </section>
-
-      <section id="convert-bar" class="hidden">
-        <div class="convert-row">
-          <label>Contenedor de salida
-            <select id="container-select">
-              <option value="">Mismo que el original</option>
-              <option value="mp4">MP4</option>
-              <option value="mkv">MKV</option>
-              <option value="ts">TS</option>
-            </select>
-          </label>
-          <button id="convert-btn" type="button" disabled>Convertir todo</button>
+        <div class="remux-row">
+          <button id="convert-btn" class="secondary" type="button" disabled>Remux archivo entero</button>
           <span id="convert-status" class="hint hidden"></span>
         </div>
       </section>
@@ -66,7 +55,18 @@
       <section id="segments-section" class="hidden">
         <div class="seg-header">
           <h2>Segmentos (<span id="seg-count">0</span>)</h2>
-          <button id="cut-btn" type="button" disabled>Cortar</button>
+          <div class="seg-controls">
+            <label class="container-label">Salida
+              <select id="container-select">
+                <option value="">Mismo</option>
+                <option value="mp4">MP4</option>
+                <option value="mkv">MKV</option>
+                <option value="ts">TS</option>
+              </select>
+            </label>
+            <span id="container-hint" class="hint">mismo que el original</span>
+            <button id="cut-btn" type="button" disabled>Cortar</button>
+          </div>
         </div>
         <ul id="segment-list"></ul>
       </section>

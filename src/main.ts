@@ -27,6 +27,7 @@ openBtn?.addEventListener("click", () => void onOpen());
 addForm?.addEventListener("submit", onAddSegment);
 cutBtn?.addEventListener("click", () => void onCut());
 convertBtn?.addEventListener("click", () => void onConvert());
+containerSelect?.addEventListener("change", updateCutButtonLabel);
 
 // Modal de preview.
 document.getElementById("preview-cancel")?.addEventListener("click", () => closePreviewModal());
@@ -93,10 +94,11 @@ async function onOpen(): Promise<void> {
     renderSegments();
     setHidden("segment-form", false);
     setHidden("segments-section", false);
-    setHidden("convert-bar", false);
-    if (containerSelect) containerSelect.value = "";
+    // NO reseteamos el selector: recordamos la preferencia del usuario
+    // (p.ej. MP4) para que el flujo MKV→MP4 sea directo al cargar.
     setConvertStatus("", false);
     if (convertBtn) convertBtn.disabled = false;
+    updateCutButtonLabel();
   } catch (e) {
     showError(String(e));
     resetAfterError();
@@ -165,6 +167,21 @@ function getContainer(): string | null {
   return v ? v : null;
 }
 
+/** Actualiza la etiqueta del botón Cortar y el hint según el contenedor
+ *  seleccionado. Así queda evidente que el selector afecta al corte. */
+function updateCutButtonLabel(): void {
+  const c = getContainer();
+  if (cutBtn && !cutBtn.disabled) {
+    cutBtn.textContent = c ? `Cortar → ${c.toUpperCase()}` : "Cortar";
+  } else if (cutBtn && cutBtn.disabled && cutBtn.textContent !== "Cortando…") {
+    cutBtn.textContent = c ? `Cortar → ${c.toUpperCase()}` : "Cortar";
+  }
+  setText(
+    "container-hint",
+    c ? `segmentos en ${c.toUpperCase()}` : "mismo que el original"
+  );
+}
+
 /** Extensión del input (sin punto). */
 function inputExt(): string {
   if (!video) return "";
@@ -225,7 +242,7 @@ async function doCut(container: string | null): Promise<void> {
     showError(String(e));
     if (cutBtn) {
       cutBtn.disabled = false;
-      cutBtn.textContent = "Cortar";
+      updateCutButtonLabel();
     }
   }
 }
@@ -321,7 +338,7 @@ function maybeReenableCut(): void {
   const busy = rows.some((r) => r.status === "pending" || r.status === "running");
   if (!busy && cutBtn) {
     cutBtn.disabled = rows.length === 0;
-    cutBtn.textContent = "Cortar";
+    updateCutButtonLabel();
   }
 }
 
@@ -334,6 +351,7 @@ function renderSegments(): void {
   const busy = rows.some((r) => r.status === "running");
   if (cutBtn && !busy) {
     cutBtn.disabled = rows.length === 0;
+    updateCutButtonLabel();
   }
 
   rows.forEach((row, i) => {
@@ -443,5 +461,4 @@ function resetAfterError(): void {
   setHidden("info", true);
   setHidden("segment-form", true);
   setHidden("segments-section", true);
-  setHidden("convert-bar", true);
 }
