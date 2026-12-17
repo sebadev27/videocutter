@@ -166,6 +166,17 @@ fn secs_from_ms(ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms_part:03}")
 }
 
+/// Resuelve la carpeta destino: si `output_dir` viene definida y no vacía, la usa;
+/// en caso contrario usa la carpeta del archivo de entrada.
+fn resolve_output_dir<'a>(input: &'a str, output_dir: Option<&'a str>) -> &'a std::path::Path {
+    if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return std::path::Path::new(dir);
+    }
+    std::path::Path::new(input)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""))
+}
+
 /// Construye la ruta de salida automática para un segmento, preservando
 /// la extensión del input. Delega en `build_output_path_with_ext`.
 #[allow(dead_code)]
@@ -175,21 +186,21 @@ pub fn build_output_path(input: &str, segment: &Segment, index: usize) -> String
         .and_then(|s| s.to_str())
         .unwrap_or("mp4")
         .to_ascii_lowercase();
-    build_output_path_with_ext(input, segment, index, &ext)
+    build_output_path_with_ext(input, segment, index, &ext, None)
 }
 
 /// Igual que `build_output_path` pero permite forzar la extensión de salida
-/// (`ext` sin punto). Útil cuando el contenedor destino difiere del de origen
-/// (p.ej. cortar un MKV y entregar MP4 recortado).
+/// (`ext` sin punto) y una carpeta destino opcional (`output_dir`).
 pub fn build_output_path_with_ext(
     input: &str,
     segment: &Segment,
     index: usize,
     ext: &str,
+    output_dir: Option<&str>,
 ) -> String {
     let path = std::path::Path::new(input);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let parent = resolve_output_dir(input, output_dir);
     let ext_clean = ext.trim_start_matches('.').to_ascii_lowercase();
 
     let suffix = match &segment.label {
@@ -221,9 +232,10 @@ pub fn build_unique_output_path_with_ext(
     segment: &Segment,
     index: usize,
     ext: &str,
+    output_dir: Option<&str>,
     used_keys: &mut HashSet<String>,
 ) -> String {
-    let base = build_output_path_with_ext(input, segment, index, ext);
+    let base = build_output_path_with_ext(input, segment, index, ext, output_dir);
     let input_key = normalize_path_key(input);
     let base_key = normalize_path_key(&base);
 
@@ -250,13 +262,16 @@ pub fn build_unique_output_path_with_ext(
     }
 }
 
-/// Construye la ruta de salida para un remux: mismo directorio y stem que el
-/// input, con la extensión del contenedor destino (`target_ext`, sin punto).
-/// Si coincidiera con `input` (ignorando mayúsculas y separadores), añade `_remux`.
-pub fn build_remux_output_path(input: &str, target_ext: &str) -> String {
+/// Construye la ruta de salida para un remux: carpeta destino (o la del input)
+/// y mismo stem, con la extensión `target_ext`. Si coincidiera con `input`, añade `_remux`.
+pub fn build_remux_output_path(
+    input: &str,
+    target_ext: &str,
+    output_dir: Option<&str>,
+) -> String {
     let path = std::path::Path::new(input);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let parent = resolve_output_dir(input, output_dir);
     let ext_clean = target_ext.trim_start_matches('.').to_ascii_lowercase();
     let candidate = parent
         .join(format!("{stem}.{ext_clean}"))
@@ -270,6 +285,68 @@ pub fn build_remux_output_path(input: &str, target_ext: &str) -> String {
     } else {
         candidate
     }
+}
+
+/// Construye la ruta de salida al unir múltiples segmentos en un solo video
+/// (`{stem}_unido.{ext}`). Nunca sobrescribe `input`.
+pub fn build_merge_output_path(
+    input: &str,
+    ext: &str,
+    output_dir: Option<&str>,
+) -> String {
+    let path = std::path::Path::new(input);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    let parent = resolve_output_dir(input, output_dir);
+    let ext_clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    let candidate = parent
+        .join(format!("{stem}_unido.{ext_clean}"))
+        .to_string_lossy()
+        .into_owned();
+    if normalize_path_key(&candidate) == normalize_path_key(input) {
+        parent
+            .join(format!("{stem}_unido_2.{ext_clean}"))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        candidate
+    }
+}
+
+/// Construye los argumentos para concatenar partes ya cortadas mediante el
+/// demuxer `concat` de FFmpeg sin recodificar (`-c copy`), preservando pistas
+/// de video/audio/subtítulos y aplicando `+faststart` en MP4/MOV.
+pub fn build_concat_args(list_file: &str, output: &str) -> Vec<String> {
+    let mut args = vec![
+        "-y".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        list_file.into(),
+        "-map".into(),
+        "0:v?".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-map".into(),
+        "0:s?".into(),
+        "-c".into(),
+        "copy".into(),
+    ];
+    append_container_flags(&mut args, output);
+    args.push(output.into());
+    args
+}
+
+/// Formatea el contenido del archivo de lista para el demuxer `concat` de FFmpeg,
+/// normalizando separadores a `/` y escapando comillas simples.
+pub fn format_concat_list(part_paths: &[String]) -> String {
+    let mut out = String::new();
+    for p in part_paths {
+        let escaped = p.replace('\\', "/").replace('\'', "'\\''");
+        out.push_str(&format!("file '{escaped}'\n"));
+    }
+    out
 }
 
 /// Sanea un label para usarlo en un nombre de archivo: deja solo
@@ -480,17 +557,44 @@ mod tests {
         let mut s2 = seg(1_000, 2_000);
         s2.label = Some("clip".into());
 
-        let o1 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s1, 0, "mp4", &mut used);
-        let o2 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s2, 1, "mp4", &mut used);
+        let o1 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s1, 0, "mp4", None, &mut used);
+        let o2 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s2, 1, "mp4", None, &mut used);
         assert!(o1.ends_with("peli_clip.mp4"), "got: {o1}");
         assert!(o2.ends_with("peli_clip_2.mp4"), "got: {o2}");
         assert_ne!(o1.to_ascii_lowercase(), o2.to_ascii_lowercase());
     }
 
     #[test]
+    fn build_output_path_respeta_carpeta_destino() {
+        let o = build_output_path_with_ext("C:/origen/peli.mp4", &seg(0, 1_000), 0, "mkv", Some("D:/salida"));
+        assert!(o.starts_with("D:/salida"), "got: {o}");
+        assert!(o.ends_with("peli_seg1.mkv"), "got: {o}");
+    }
+
+    #[test]
     fn build_remux_output_path_evita_sobrescribir_input_case_insensitive() {
-        let out = build_remux_output_path("C:/v/VIDEO.MP4", "mp4");
+        let out = build_remux_output_path("C:/v/VIDEO.MP4", "mp4", None);
         assert!(out.ends_with("VIDEO_remux.mp4"), "got: {out}");
+    }
+
+    #[test]
+    fn build_merge_y_concat_args_son_correctos() {
+        let out = build_merge_output_path("C:/v/peli.mkv", "mp4", Some("D:/export"));
+        assert!(out.starts_with("D:/export"), "got: {out}");
+        assert!(out.ends_with("peli_unido.mp4"), "got: {out}");
+
+        let list = format_concat_list(&[
+            "C:\\tmp\\part_0000.mp4".into(),
+            "C:\\tmp\\it's_part_0001.mp4".into(),
+        ]);
+        assert!(list.contains("file 'C:/tmp/part_0000.mp4'\n"));
+        assert!(list.contains("file 'C:/tmp/it'\\''s_part_0001.mp4'\n"));
+
+        let args = build_concat_args("C:/tmp/list.txt", &out);
+        assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == "concat"));
+        assert!(args.windows(2).any(|w| w[0] == "-safe" && w[1] == "0"));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
+        assert!(args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
     }
 
     #[test]

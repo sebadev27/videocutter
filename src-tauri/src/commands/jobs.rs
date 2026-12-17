@@ -1,18 +1,18 @@
-// === commands/jobs.rs: comando de corte + worker secuencial sobre canal mpsc ===
+// === commands/jobs.rs: corte, unión, cancelación y worker secuencial mpsc ===
 //
 // Usa un canal `tokio::sync::mpsc::unbounded_channel` con un único worker
 // persistente que consume trabajos FIFO sin condiciones de carrera.
-// Cada trabajo recibe un `job_id` único y notifica su finalización con eventos
-// "cut-done" / "cut-error".
+// Cada trabajo lleva `job_id` único y `batch_gen` para soportar cancelación
+// inmediata, notificando vía "cut-progress" / "cut-done" / "cut-error" / "cut-cancelled".
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::AbortHandle;
 
 use crate::error::{AppError, AppResult};
@@ -31,6 +31,10 @@ pub struct AppState {
     /// Handle del escaneo de keyframes activo (si hay uno) para cancelarlo al
     /// cargar otro video y no desperdiciar disco/CPU.
     keyframes_abort: Mutex<Option<AbortHandle>>,
+    /// Generación de cancelación: al incrementarse, mata el ffmpeg activo y
+    /// descarta los trabajos pendientes de generaciones anteriores.
+    cancel_gen: Arc<AtomicU64>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -40,6 +44,8 @@ impl AppState {
             worker_tx: Mutex::new(None),
             initial_file: Mutex::new(initial_file),
             keyframes_abort: Mutex::new(None),
+            cancel_gen: Arc::new(AtomicU64::new(0)),
+            cancel_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -55,6 +61,17 @@ impl AppState {
     /// Genera un identificador único monotónico (> 0) para cada trabajo.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_job_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Generación actual del lote para etiquetar trabajos recién encolados.
+    pub(crate) fn current_batch_gen(&self) -> u64 {
+        self.cancel_gen.load(Ordering::SeqCst)
+    }
+
+    /// Cancela el trabajo activo y cualquier trabajo encolado pendiente.
+    pub(crate) fn cancel_all(&self) {
+        self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
     }
 
     /// Encola un trabajo en el worker persistente (arrancándolo si aún no existe
@@ -73,8 +90,10 @@ impl AppState {
             let (tx, rx) = mpsc::unbounded_channel::<Job>();
             let app2 = app.clone();
             let ffmpeg2 = ffmpeg.to_string();
+            let cancel_gen = self.cancel_gen.clone();
+            let cancel_notify = self.cancel_notify.clone();
             tauri::async_runtime::spawn(async move {
-                worker_loop(rx, app2, ffmpeg2).await;
+                worker_loop(rx, app2, ffmpeg2, cancel_gen, cancel_notify).await;
             });
             *guard = Some(tx);
         }
@@ -102,6 +121,12 @@ pub struct CutErrorEvent {
     pub error: String,
 }
 
+/// Evento emitido cuando un trabajo fue cancelado por el usuario.
+#[derive(Serialize, Clone)]
+pub struct CutCancelledEvent {
+    pub job_id: u64,
+}
+
 /// Evento de progreso en vivo emitido durante el procesamiento de ffmpeg.
 #[derive(Serialize, Clone)]
 pub struct CutProgressEvent {
@@ -126,20 +151,35 @@ pub fn take_initial_file(state: tauri::State<'_, AppState>) -> Option<String> {
     state.initial_file.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// Corta todos los `segments` de `input`. Si `output_container` es None o
-/// coincide (case-insensitive) con el contenedor del input, corta con `-c copy`
-/// preservando el contenedor. Si difiere, aplica remux por stream según un
-/// `CompatReport`. Devuelve los trabajos encolados (`job_id` + `output`) en orden.
+/// Cancela el trabajo de FFmpeg en curso y cualquier otro trabajo pendiente en la cola.
 #[tauri::command]
-pub async fn cut_segments(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    input: String,
-    segments: Vec<Segment>,
-    output_container: Option<String>,
-) -> AppResult<Vec<QueuedJob>> {
+pub fn cancel_jobs(state: tauri::State<'_, AppState>) {
+    state.cancel_all();
+}
+
+/// Valida la carpeta de salida opcional: si se especifica, debe existir como directorio.
+pub(crate) fn validate_output_dir(output_dir: Option<&str>) -> AppResult<Option<String>> {
+    let trimmed = output_dir.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(dir) = trimmed {
+        if !std::path::Path::new(dir).is_dir() {
+            return Err(AppError::Other(format!(
+                "La carpeta de salida no existe: {dir}"
+            )));
+        }
+        return Ok(Some(dir.to_string()));
+    }
+    Ok(None)
+}
+
+/// Valida segmentos y resuelve extensión destino + CompatReport opcional.
+async fn prepare_container(
+    app: &tauri::AppHandle,
+    input: &str,
+    segments: &[Segment],
+    output_container: Option<&str>,
+) -> AppResult<(String, Option<compat::CompatReport>)> {
     if segments.is_empty() {
-        return Err(AppError::Other("No hay segmentos para cortar.".into()));
+        return Err(AppError::Other("No hay segmentos para procesar.".into()));
     }
     for (i, seg) in segments.iter().enumerate() {
         if seg.start_ms >= seg.end_ms {
@@ -150,34 +190,45 @@ pub async fn cut_segments(
         }
     }
 
-    let ffmpeg = resolve_ffmpeg(&app);
-
-    // Determina la extensión de salida normalizada a minúsculas y si hay cambio.
-    let input_ext = std::path::Path::new(&input)
+    let input_ext = std::path::Path::new(input)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("mp4")
         .to_ascii_lowercase();
     let (out_ext, changed) = match output_container
-        .as_deref()
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
     {
         Some(c) if !c.is_empty() && c != input_ext => (c, true),
-        _ => (input_ext.clone(), false),
+        _ => (input_ext, false),
     };
 
-    // Si hay cambio de contenedor, analizamos solo metadatos (sin escanear keyframes).
     let report: Option<compat::CompatReport> = if changed {
-        let ffprobe = crate::commands::ffprobe::resolve_ffprobe(&app);
-        let info = crate::ffmpeg::probe::analyze_metadata(&input, &ffprobe).await?;
+        let ffprobe = crate::commands::ffprobe::resolve_ffprobe(app);
+        let info = crate::ffmpeg::probe::analyze_metadata(input, &ffprobe).await?;
         Some(compat::CompatReport::for_target(&info, &out_ext))
     } else {
         None
     };
 
-    // Si el report es all_copy, vale `-c copy` con la nueva extensión.
-    // Solo usamos el report per-stream si hay streams que transcodificar o dropear.
-    let report_for_jobs = report.filter(|r| !r.all_copy);
+    Ok((out_ext, report.filter(|r| !r.all_copy)))
+}
+
+/// Corta todos los `segments` de `input` en archivos separados.
+#[tauri::command]
+pub async fn cut_segments(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    input: String,
+    segments: Vec<Segment>,
+    output_container: Option<String>,
+    output_dir: Option<String>,
+) -> AppResult<Vec<QueuedJob>> {
+    let out_dir = validate_output_dir(output_dir.as_deref())?;
+    let (out_ext, report_for_jobs) =
+        prepare_container(&app, &input, &segments, output_container.as_deref()).await?;
+
+    let ffmpeg = resolve_ffmpeg(&app);
+    let batch_gen = state.current_batch_gen();
 
     let mut used_outputs: HashSet<String> = HashSet::with_capacity(segments.len());
     let mut queued = Vec::with_capacity(segments.len());
@@ -187,6 +238,7 @@ pub async fn cut_segments(
             seg,
             i,
             &out_ext,
+            out_dir.as_deref(),
             &mut used_outputs,
         );
         let job_id = state.next_id();
@@ -195,6 +247,7 @@ pub async fn cut_segments(
             &ffmpeg,
             Job::Cut {
                 job_id,
+                batch_gen,
                 input: input.clone(),
                 output: out.clone(),
                 segment: seg.clone(),
@@ -211,46 +264,157 @@ pub async fn cut_segments(
     Ok(queued)
 }
 
-/// Worker secuencial: recibe trabajos por el canal uno a uno, lanza ffmpeg y
-/// emite eventos al frontend.
+/// Corta todos los `segments` y los une sin recodificar (`-f concat -c copy`)
+/// en un único archivo `{stem}_unido.{ext}`.
+#[tauri::command]
+pub async fn merge_segments(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    input: String,
+    segments: Vec<Segment>,
+    output_container: Option<String>,
+    output_dir: Option<String>,
+) -> AppResult<QueuedJob> {
+    let out_dir = validate_output_dir(output_dir.as_deref())?;
+    let (out_ext, report_for_jobs) =
+        prepare_container(&app, &input, &segments, output_container.as_deref()).await?;
+
+    let output = command_builder::build_merge_output_path(&input, &out_ext, out_dir.as_deref());
+    let job_id = state.next_id();
+    let batch_gen = state.current_batch_gen();
+    let ffmpeg = resolve_ffmpeg(&app);
+
+    state.submit(
+        &app,
+        &ffmpeg,
+        Job::Merge {
+            job_id,
+            batch_gen,
+            input,
+            output: output.clone(),
+            out_ext,
+            segments,
+            report: report_for_jobs,
+        },
+    )?;
+
+    Ok(QueuedJob { job_id, output })
+}
+
+/// Worker secuencial: recibe trabajos por el canal uno a uno, lanza ffmpeg con
+/// soporte de progreso y cancelación, y emite eventos al frontend.
 async fn worker_loop(
     mut rx: mpsc::UnboundedReceiver<Job>,
     app: tauri::AppHandle,
     ffmpeg: String,
+    cancel_gen: Arc<AtomicU64>,
+    cancel_notify: Arc<Notify>,
 ) {
     while let Some(job) = rx.recv().await {
-        let (job_id, output, total_ms, args) = match job {
+        let job_id = job.job_id();
+        let batch_gen = job.batch_gen();
+        if cancel_gen.load(Ordering::SeqCst) != batch_gen {
+            let _ = app.emit("cut-cancelled", CutCancelledEvent { job_id });
+            continue;
+        }
+
+        match job {
             Job::Cut {
-                job_id,
                 input,
                 output,
                 segment,
                 profile,
                 report,
+                ..
             } => {
-                let dur = segment.duration_ms();
-                let a = match report {
+                let total_ms = segment.duration_ms();
+                let args = match report {
                     Some(r) => command_builder::build_cut_remux_args(&input, &output, &segment, &r),
                     None => command_builder::build_cut_args(&input, &output, &segment, &profile),
                 };
-                (job_id, output, dur, a)
+                run_single_job(
+                    &app,
+                    &ffmpeg,
+                    job_id,
+                    batch_gen,
+                    output,
+                    total_ms,
+                    args,
+                    &cancel_gen,
+                    &cancel_notify,
+                )
+                .await;
             }
             Job::Remux {
-                job_id,
                 input,
                 output,
                 duration_ms,
                 report,
+                ..
             } => {
-                let a = command_builder::build_remux_args(&input, &output, &report);
-                (job_id, output, duration_ms, a)
+                let args = command_builder::build_remux_args(&input, &output, &report);
+                run_single_job(
+                    &app,
+                    &ffmpeg,
+                    job_id,
+                    batch_gen,
+                    output,
+                    duration_ms,
+                    args,
+                    &cancel_gen,
+                    &cancel_notify,
+                )
+                .await;
             }
-        };
+            Job::Merge {
+                input,
+                output,
+                out_ext,
+                segments,
+                report,
+                ..
+            } => {
+                run_merge_job(
+                    &app,
+                    &ffmpeg,
+                    job_id,
+                    batch_gen,
+                    &input,
+                    output,
+                    &out_ext,
+                    &segments,
+                    report.as_ref(),
+                    &cancel_gen,
+                    &cancel_notify,
+                )
+                .await;
+            }
+        }
+    }
+}
 
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut last_pct: f64 = -1.0;
+#[allow(clippy::too_many_arguments)]
+async fn run_single_job(
+    app: &tauri::AppHandle,
+    ffmpeg: &str,
+    job_id: u64,
+    batch_gen: u64,
+    output: String,
+    total_ms: u64,
+    args: Vec<String>,
+    cancel_gen: &AtomicU64,
+    cancel_notify: &Notify,
+) {
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_pct: f64 = -1.0;
 
-        let res = runner::run_ffmpeg_with_progress(&ffmpeg, args, |p| {
+    let res = runner::run_ffmpeg_with_progress(
+        ffmpeg,
+        args,
+        cancel_gen,
+        batch_gen,
+        cancel_notify,
+        |p| {
             let pct = p.percent(total_ms);
             let now = Instant::now();
             if now.duration_since(last_emit) >= Duration::from_millis(120)
@@ -268,31 +432,185 @@ async fn worker_loop(
                     },
                 );
             }
-        })
-        .await;
+        },
+    )
+    .await;
 
-        match res {
-            Ok(()) => {
-                let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    emit_job_result(app, job_id, output, res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_merge_job(
+    app: &tauri::AppHandle,
+    ffmpeg: &str,
+    job_id: u64,
+    batch_gen: u64,
+    input: &str,
+    output: String,
+    out_ext: &str,
+    segments: &[Segment],
+    report: Option<&compat::CompatReport>,
+    cancel_gen: &AtomicU64,
+    cancel_notify: &Notify,
+) {
+    let temp_dir =
+        std::env::temp_dir().join(format!("videocutter_merge_{job_id}_{}", std::process::id()));
+    let res = execute_merge_steps(
+        app,
+        ffmpeg,
+        job_id,
+        batch_gen,
+        input,
+        &output,
+        out_ext,
+        segments,
+        report,
+        &temp_dir,
+        cancel_gen,
+        cancel_notify,
+    )
+    .await;
+
+    // Siempre limpia archivos temporales del merge.
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    emit_job_result(app, job_id, output, res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_merge_steps(
+    app: &tauri::AppHandle,
+    ffmpeg: &str,
+    job_id: u64,
+    batch_gen: u64,
+    input: &str,
+    output: &str,
+    out_ext: &str,
+    segments: &[Segment],
+    report: Option<&compat::CompatReport>,
+    temp_dir: &std::path::Path,
+    cancel_gen: &AtomicU64,
+    cancel_notify: &Notify,
+) -> AppResult<()> {
+    std::fs::create_dir_all(temp_dir)?;
+    let total_ms: u64 = segments.iter().map(Segment::duration_ms).sum();
+    let mut part_paths = Vec::with_capacity(segments.len());
+    let mut done_ms: u64 = 0;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    // Fase 1 (0%..85%): corta cada segmento en la carpeta temporal.
+    for (i, seg) in segments.iter().enumerate() {
+        let part_path = temp_dir
+            .join(format!("part_{i:04}.{out_ext}"))
+            .to_string_lossy()
+            .into_owned();
+        let args = match report {
+            Some(r) => command_builder::build_cut_remux_args(input, &part_path, seg, r),
+            None => command_builder::build_cut_args(input, &part_path, seg, &ExportProfile::Copy),
+        };
+        let seg_dur = seg.duration_ms();
+        runner::run_ffmpeg_with_progress(
+            ffmpeg,
+            args,
+            cancel_gen,
+            batch_gen,
+            cancel_notify,
+            |p| {
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= Duration::from_millis(120) {
+                    last_emit = now;
+                    let cur = done_ms.saturating_add(p.time_ms.min(seg_dur));
+                    let pct = if total_ms > 0 {
+                        ((cur as f64 / total_ms as f64) * 85.0).clamp(0.0, 85.0)
+                    } else {
+                        0.0
+                    };
+                    let _ = app.emit(
+                        "cut-progress",
+                        CutProgressEvent {
+                            job_id,
+                            percent: pct,
+                            time_ms: cur,
+                            speed: p.speed,
+                        },
+                    );
+                }
+            },
+        )
+        .await?;
+        done_ms = done_ms.saturating_add(seg_dur);
+        part_paths.push(part_path);
+    }
+
+    // Fase 2 (85%..100%): concatena todas las partes sin recodificar.
+    let list_file = temp_dir.join("concat.txt");
+    let list_content = command_builder::format_concat_list(&part_paths);
+    std::fs::write(&list_file, list_content)?;
+    let list_str = list_file.to_string_lossy().into_owned();
+    let concat_args = command_builder::build_concat_args(&list_str, output);
+
+    runner::run_ffmpeg_with_progress(
+        ffmpeg,
+        concat_args,
+        cancel_gen,
+        batch_gen,
+        cancel_notify,
+        |p| {
+            let now = Instant::now();
+            if now.duration_since(last_emit) >= Duration::from_millis(120) {
+                last_emit = now;
+                let ratio = if total_ms > 0 {
+                    (p.time_ms as f64 / total_ms as f64).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let pct = 85.0 + ratio * 15.0;
                 let _ = app.emit(
-                    "cut-done",
-                    CutDoneEvent {
+                    "cut-progress",
+                    CutProgressEvent {
                         job_id,
-                        output,
-                        size_bytes,
+                        percent: pct,
+                        time_ms: p.time_ms,
+                        speed: p.speed,
                     },
                 );
             }
-            Err(e) => {
-                let _ = app.emit(
-                    "cut-error",
-                    CutErrorEvent {
-                        job_id,
-                        output,
-                        error: e.to_string(),
-                    },
-                );
-            }
+        },
+    )
+    .await
+}
+
+fn emit_job_result(
+    app: &tauri::AppHandle,
+    job_id: u64,
+    output: String,
+    res: AppResult<()>,
+) {
+    match res {
+        Ok(()) => {
+            let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            let _ = app.emit(
+                "cut-done",
+                CutDoneEvent {
+                    job_id,
+                    output,
+                    size_bytes,
+                },
+            );
+        }
+        Err(AppError::Cancelled) => {
+            // Borra archivo parcial si quedó a medio escribir al cancelar.
+            let _ = std::fs::remove_file(&output);
+            let _ = app.emit("cut-cancelled", CutCancelledEvent { job_id });
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "cut-error",
+                CutErrorEvent {
+                    job_id,
+                    output,
+                    error: e.to_string(),
+                },
+            );
         }
     }
 }

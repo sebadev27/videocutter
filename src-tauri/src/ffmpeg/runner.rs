@@ -1,13 +1,15 @@
-// === ffmpeg/runner.rs: ejecuta ffmpeg con streaming de progreso en vivo ===
+// === ffmpeg/runner.rs: ejecuta ffmpeg con progreso en vivo y cancelación ===
 //
 // Inyecta `-progress pipe:1 -nostats` para leer bloques `key=value` desde
 // stdout en tiempo real, mientras drena stderr en paralelo (evitando deadlocks)
-// para informar el motivo real si ffmpeg falla.
+// y escucha señales de cancelación para matar el proceso hijo de inmediato.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 use crate::error::{AppError, AppResult};
 use crate::ffmpeg::progress::{parse_progress, Progress};
@@ -15,17 +17,35 @@ use crate::ffmpeg::progress::{parse_progress, Progress};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Espera hasta que `cancel_gen` difiera de `batch_gen`.
+async fn wait_cancelled(cancel_gen: &AtomicU64, batch_gen: u64, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        if cancel_gen.load(Ordering::SeqCst) != batch_gen {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Ejecuta `ffmpeg.exe` (ruta `exe`) con `args`, invocando `on_progress` por
-/// cada bloque reportado en `-progress pipe:1`. Captura `stderr` para reportar
-/// errores claros y evita abrir consola en Windows.
+/// cada bloque reportado en `-progress pipe:1`. Si `cancel_gen` cambia respecto
+/// a `batch_gen`, mata el proceso hijo de inmediato y devuelve `AppError::Cancelled`.
 pub async fn run_ffmpeg_with_progress<F>(
     exe: &str,
     args: Vec<String>,
+    cancel_gen: &AtomicU64,
+    batch_gen: u64,
+    cancel_notify: &Notify,
     mut on_progress: F,
 ) -> AppResult<()>
 where
     F: FnMut(Progress),
 {
+    if cancel_gen.load(Ordering::SeqCst) != batch_gen {
+        return Err(AppError::Cancelled);
+    }
+
     let mut full_args = Vec::with_capacity(args.len() + 3);
     full_args.push("-progress".into());
     full_args.push("pipe:1".into());
@@ -36,7 +56,8 @@ where
     cmd.args(&full_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -60,19 +81,52 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let mut block = String::new();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let is_end_of_block = line.starts_with("progress=");
-        block.push_str(&line);
-        block.push('\n');
-        if is_end_of_block {
-            if let Some(p) = parse_progress(&block) {
-                on_progress(p);
+    let mut cancelled = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_gen, batch_gen, cancel_notify) => {
+                cancelled = true;
+                break;
             }
-            block.clear();
+            next = lines.next_line() => {
+                match next {
+                    Ok(Some(line)) => {
+                        let is_end_of_block = line.starts_with("progress=");
+                        block.push_str(&line);
+                        block.push('\n');
+                        if is_end_of_block {
+                            if let Some(p) = parse_progress(&block) {
+                                on_progress(p);
+                            }
+                            block.clear();
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
     }
 
-    let status = child.wait().await?;
+    if cancelled {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stderr_task.abort();
+        return Err(AppError::Cancelled);
+    }
+
+    let status = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_gen, batch_gen, cancel_notify) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(AppError::Cancelled);
+        }
+        st = child.wait() => st?,
+    };
+
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if status.success() {

@@ -19,35 +19,65 @@ export async function takeInitialFile(): Promise<string | null> {
   return await invoke<string | null>("take_initial_file");
 }
 
-/** Corta todos los `segments` de `input`. `outputContainer`:
- *  - null/"" → preserva el contenedor del input (`-c copy`).
- *  - "mp4"/"mkv"/"ts" → cambia de contenedor (remux per-stream si hace falta). */
+/** Corta todos los `segments` de `input` en archivos separados. */
 export async function cutSegments(
   input: string,
   segments: Segment[],
-  outputContainer: string | null
+  outputContainer: string | null,
+  outputDir: string | null
 ): Promise<QueuedJob[]> {
   return await invoke<QueuedJob[]>("cut_segments", {
     input,
     segments,
     outputContainer: outputContainer ?? null,
+    outputDir: outputDir ?? null,
   });
+}
+
+/** Corta todos los `segments` y los une en un único archivo (`-f concat -c copy`). */
+export async function mergeSegments(
+  input: string,
+  segments: Segment[],
+  outputContainer: string | null,
+  outputDir: string | null
+): Promise<QueuedJob> {
+  return await invoke<QueuedJob>("merge_segments", {
+    input,
+    segments,
+    outputContainer: outputContainer ?? null,
+    outputDir: outputDir ?? null,
+  });
+}
+
+/** Cancela el proceso de FFmpeg activo y cualquier trabajo pendiente en cola. */
+export async function cancelJobs(): Promise<void> {
+  await invoke<void>("cancel_jobs");
 }
 
 /** Devuelve un preview de qué pasaría al reenvolver `input` a `targetExt`.
  *  No ejecuta ffmpeg. */
 export async function remuxPreview(
   input: string,
-  targetExt: string
+  targetExt: string,
+  outputDir: string | null
 ): Promise<RemuxPreview> {
-  return await invoke<RemuxPreview>("remux_preview", { input, targetExt });
+  return await invoke<RemuxPreview>("remux_preview", {
+    input,
+    targetExt,
+    outputDir: outputDir ?? null,
+  });
 }
 
 /** Ejecuta el remux de `input` a `targetExt` (archivo entero, sin cortar).
  *  Devuelve el trabajo encolado (`job_id` + ruta de salida prevista). */
 export async function remuxRun(
   input: string,
-  targetExt: string
+  targetExt: string,
+  outputDir: string | null
 ): Promise<QueuedJob> {
-  return await invoke<QueuedJob>("remux_run", { input, targetExt });
+  return await invoke<QueuedJob>("remux_run", {
+    input,
+    targetExt,
+    outputDir: outputDir ?? null,
+  });
 }

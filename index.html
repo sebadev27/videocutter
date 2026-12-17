@@ -40,7 +40,14 @@
           <div id="convert-progress" class="progress-bar hidden" aria-label="Progreso de conversión">
             <div id="convert-progress-fill" class="progress-fill"></div>
           </div>
+          <button id="cancel-convert-btn" class="danger small hidden" type="button">Cancelar</button>
           <button id="convert-reveal-btn" class="secondary small hidden" type="button">Abrir carpeta</button>
+        </div>
+        <div class="outdir-row">
+          <span class="label">Guardar en</span>
+          <span id="outdir-text" class="hint outdir-text">misma carpeta que el original</span>
+          <button id="outdir-btn" class="secondary small" type="button">Cambiar</button>
+          <button id="outdir-reset-btn" class="secondary small hidden" type="button">Restablecer</button>
         </div>
       </section>
 
@@ -58,7 +65,10 @@
           </label>
           <button type="submit">Añadir</button>
         </form>
-        <p id="nearest-kf" class="hint hidden"></p>
+        <div id="nearest-kf-row" class="kf-row hidden">
+          <p id="nearest-kf" class="hint"></p>
+          <button id="snap-kf-btn" class="link-btn hidden" type="button">Ajustar a keyframes</button>
+        </div>
         <p id="form-error" class="error hidden"></p>
       </section>
 
@@ -82,6 +92,10 @@
         <div class="seg-header">
           <h2>Segmentos (<span id="seg-count">0</span>)</h2>
           <div class="seg-controls">
+            <label class="merge-toggle">
+              <input id="merge-checkbox" type="checkbox" />
+              Unir en 1 video
+            </label>
             <label class="container-label">Salida
               <select id="container-select">
                 <option value="">Mismo</option>
@@ -92,7 +106,15 @@
             </label>
             <span id="container-hint" class="hint">mismo que el original</span>
             <button id="cut-btn" type="button" disabled>Cortar</button>
+            <button id="cancel-cut-btn" class="danger hidden" type="button">Cancelar</button>
           </div>
+        </div>
+        <div id="merge-status-row" class="merge-status-row hidden">
+          <div id="merge-progress" class="progress-bar hidden" aria-label="Progreso de unión">
+            <div id="merge-progress-fill" class="progress-fill"></div>
+          </div>
+          <span id="merge-status" class="hint"></span>
+          <button id="merge-reveal-btn" class="secondary small hidden" type="button">Abrir carpeta</button>
         </div>
         <ul id="segment-list"></ul>
       </section>

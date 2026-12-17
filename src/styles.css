@@ -127,6 +127,18 @@ button:active:not(:disabled) { background: #3730a3; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.secondary { background: #fff; color: #374151; border-color: #d1d5db; }
 button.secondary:hover:not(:disabled) { background: #f3f4f6; }
+button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+button.danger:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
+button.link-btn {
+  background: transparent;
+  border: none;
+  color: #4f46e5;
+  padding: 2px 4px;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+button.link-btn:hover:not(:disabled) { background: transparent; color: #3730a3; }
 
 #segment-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .seg-item {
@@ -169,6 +181,13 @@ button.small { padding: 4px 10px; font-size: 12px; }
 #container-hint { font-size: 12px; }
 
 .remux-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap; }
+.outdir-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border-top: 1px solid #f0f1f4; padding-top: 10px; }
+.outdir-text { margin: 0; max-width: 480px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kf-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.kf-row .hint { margin: 0; }
+.merge-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; user-select: none; }
+.merge-status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 6px; }
+.merge-status-row .hint { margin: 0; }
 
 /* Tarjeta Dividir */
 #divide-card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 20px; }
@@ -184,6 +203,7 @@ button.small { padding: 4px 10px; font-size: 12px; }
 .status-running { background: #eef2ff; color: #4338ca; }
 .status-done { background: #ecfdf5; color: #065f46; }
 .status-error { background: #fef2f2; color: #b91c1c; }
+.status-cancelled { background: #f3f4f6; color: #6b7280; }
 
 /* Selector de contenedor (en cabecera de segmentos) y modal */
 select { font-family: inherit; font-size: 14px; border-radius: 8px; border: 1px solid #d1d5db; padding: 6px 10px; background: #fff; color: inherit; outline: none; }
@@ -263,6 +283,10 @@ select:focus { border-color: #6366f1; }
   .status-running { background: #1e293b; color: #c7d2fe; }
   .status-done { background: #0f2a22; color: #6ee7b7; }
   .status-error { background: #2a1010; color: #fca5a5; }
+  .status-cancelled { background: #2a2b2e; color: #9ca3af; }
+  .outdir-row { border-top-color: #34363b; }
+  button.link-btn { color: #818cf8; }
+  button.link-btn:hover:not(:disabled) { color: #a5b4fc; }
   .progress-bar { background: #34363b; }
   .progress-fill { background: #818cf8; }
   input:focus { border-color: #818cf8; }

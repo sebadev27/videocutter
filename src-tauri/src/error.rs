@@ -26,6 +26,9 @@ pub enum AppError {
     #[error("Formato de video no soportado: {0}")]
     UnsupportedFormat(String),
 
+    #[error("Operación cancelada por el usuario")]
+    Cancelled,
+
     #[error("Error inesperado: {0}")]
     Other(String),
 }

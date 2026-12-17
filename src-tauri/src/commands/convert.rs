@@ -12,7 +12,7 @@
 use serde::Serialize;
 
 use crate::commands::ffprobe::resolve_ffprobe;
-use crate::commands::jobs::{resolve_ffmpeg, AppState, QueuedJob};
+use crate::commands::jobs::{resolve_ffmpeg, validate_output_dir, AppState, QueuedJob};
 use crate::error::AppResult;
 use crate::ffmpeg::{command_builder, compat, probe};
 use crate::jobs::queue::Job;
@@ -43,12 +43,14 @@ pub async fn remux_preview(
     app: tauri::AppHandle,
     input: String,
     target_ext: String,
+    output_dir: Option<String>,
 ) -> AppResult<RemuxPreview> {
     let ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let out_dir = validate_output_dir(output_dir.as_deref())?;
     let ffprobe = resolve_ffprobe(&app);
     let info = probe::analyze_metadata(&input, &ffprobe).await?;
     let report = compat::CompatReport::for_target(&info, &ext);
-    let output_path = command_builder::build_remux_output_path(&input, &ext);
+    let output_path = command_builder::build_remux_output_path(&input, &ext, out_dir.as_deref());
 
     let streams = info
         .streams
@@ -83,13 +85,16 @@ pub async fn remux_run(
     state: tauri::State<'_, AppState>,
     input: String,
     target_ext: String,
+    output_dir: Option<String>,
 ) -> AppResult<QueuedJob> {
     let ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let out_dir = validate_output_dir(output_dir.as_deref())?;
     let ffprobe = resolve_ffprobe(&app);
     let info = probe::analyze_metadata(&input, &ffprobe).await?;
     let report = compat::CompatReport::for_target(&info, &ext);
-    let output = command_builder::build_remux_output_path(&input, &ext);
+    let output = command_builder::build_remux_output_path(&input, &ext, out_dir.as_deref());
     let job_id = state.next_id();
+    let batch_gen = state.current_batch_gen();
 
     let ffmpeg = resolve_ffmpeg(&app);
     state.submit(
@@ -97,6 +102,7 @@ pub async fn remux_run(
         &ffmpeg,
         Job::Remux {
             job_id,
+            batch_gen,
             input: input.clone(),
             output: output.clone(),
             duration_ms: info.duration_ms,

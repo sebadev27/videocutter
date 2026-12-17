@@ -6,10 +6,11 @@ Aplicación de escritorio para Windows que corta y reenvuelve video de forma
 ## Funcionalidades
 
 - **Análisis rápido con `ffprobe`**: duración, contenedor, tamaño, pistas (video/audio/subtítulos) y detección de keyframes.
-- **Corte sin recodificar (`-c copy`)**: preserva todas las pistas de video, audio y subtítulos, con `-movflags +faststart` en salidas MP4/MOV y desduplicación automática de nombres.
+- **Corte sin recodificar (`-c copy`)**: preserva todas las pistas de video, audio y subtítulos, con `-movflags +faststart` en salidas MP4/MOV, desduplicación automática de nombres y ajuste a keyframes en 1 clic.
+- **Unir en 1 video (`-f concat -c copy`)**: recorta los tramos seleccionados y los concatena en un solo archivo sin recodificar (ideal para quitar anuncios o silencios).
 - **Dividir en partes**: divide un archivo en `N` partes iguales o por tamaño máximo en MB con estimación previa y tamaño real al terminar.
-- **Cambio de contenedor (`MKV ↔ MP4 ↔ TS`)**: preview de compatibilidad por pista (copiar / transcodificar / descartar, ignorando carátulas embebidas `attached_pic`), tanto al cortar como al convertir el archivo completo.
-- **Progreso en vivo**: porcentaje y velocidad en tiempo real vía `-progress pipe:1`, más botón **Abrir carpeta** para ver los archivos generados en el Explorador.
+- **Cambio de contenedor (`MKV ↔ MP4 ↔ TS`)**: preview de compatibilidad por pista (copiar / transcodificar / descartar, ignorando carátulas embebidas `attached_pic`), tanto al cortar/unir como al convertir el archivo completo.
+- **Progreso en vivo y cancelación**: porcentaje y velocidad en tiempo real vía `-progress pipe:1`, botón **Cancelar** (mata FFmpeg y limpia archivos parciales), carpeta de salida opcional y botón **Abrir carpeta**.
 - **Arrastrar y soltar**: arrastra videos directamente sobre la ventana abierta o sobre `VideoCutter.exe` ("Abrir con…").
 
 ## Stack
@@ -45,6 +46,9 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 # 5. Generar instalador de Windows (NSIS)
 npm run tauri build
+
+# 6. O generar paquete portable (.zip sin instalador)
+powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 ```
 
 ## Estructura

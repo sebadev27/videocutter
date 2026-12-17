@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   computePartCount,
   estimateSegmentBytes,
+  findNearestKeyframes,
   formatBytes,
   splitDurationIntoSegments,
 } from "../src/divide.ts";
@@ -59,5 +60,34 @@ describe("splitDurationIntoSegments", () => {
     const segs = splitDurationIntoSegments(2, 5);
     assert.ok(segs.every((s) => s.end_ms > s.start_ms));
     assert.equal(segs.at(-1)?.end_ms, 2);
+  });
+});
+
+describe("findNearestKeyframes", () => {
+  const kfs = [0, 2_000, 4_000, 6_000, 8_000];
+
+  it("encuentra los keyframes envolventes", () => {
+    assert.deepEqual(findNearestKeyframes(kfs, 2_500, 5_100, 10_000), {
+      beforeStart: 2_000,
+      afterEnd: 6_000,
+    });
+  });
+
+  it("respeta coincidencia exacta con keyframes", () => {
+    assert.deepEqual(findNearestKeyframes(kfs, 2_000, 6_000, 10_000), {
+      beforeStart: 2_000,
+      afterEnd: 6_000,
+    });
+  });
+
+  it("usa durationMs si endMs supera el ultimo keyframe", () => {
+    assert.deepEqual(findNearestKeyframes(kfs, 7_000, 9_500, 10_000), {
+      beforeStart: 6_000,
+      afterEnd: 10_000,
+    });
+  });
+
+  it("devuelve null sin keyframes", () => {
+    assert.equal(findNearestKeyframes([], 1_000, 2_000, 5_000), null);
   });
 });

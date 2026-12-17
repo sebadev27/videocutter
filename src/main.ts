@@ -6,8 +6,18 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { analyzeVideo, cutSegments, loadKeyframes, remuxPreview, remuxRun, takeInitialFile } from "./ipc";
+import {
+  analyzeVideo,
+  cancelJobs,
+  cutSegments,
+  loadKeyframes,
+  mergeSegments,
+  remuxPreview,
+  remuxRun,
+  takeInitialFile,
+} from "./ipc";
 import type {
+  CutCancelledEvent,
   CutDoneEvent,
   CutErrorEvent,
   CutProgressEvent,
@@ -20,6 +30,7 @@ import {
   type DivideMode,
   computePartCount,
   estimateSegmentBytes,
+  findNearestKeyframes,
   formatBytes,
   splitDurationIntoSegments,
 } from "./divide";
@@ -38,21 +49,36 @@ let pendingAction: (() => Promise<void>) | null = null;
 // ID del trabajo activo de "Remux archivo entero" y ruta resultante para "Abrir carpeta".
 let convertJobId: number | null = null;
 let lastConvertOutput: string | null = null;
+// ID del trabajo activo de "Unir en 1 video" y ruta resultante.
+let mergeJobId: number | null = null;
+let lastMergeOutput: string | null = null;
+// Carpeta de salida personalizada (null = misma carpeta que el video original).
+let outputDir: string | null = null;
+// Sugerencia de ajuste exacto a keyframes para el último segmento añadido.
+let pendingKeyframeSnap: { row: SegmentRow; beforeStart: number; afterEnd: number } | null = null;
 // Contador de generación de video cargado para descartar keyframes de cargas previas.
 let loadGeneration = 0;
 let dragOverlayVisible = false;
 // Buffer para eventos que llegan antes de que resuelva el invoke (cortes muy rápidos).
 type EarlyJobEvent =
   | { kind: "done"; payload: CutDoneEvent }
-  | { kind: "error"; payload: CutErrorEvent };
+  | { kind: "error"; payload: CutErrorEvent }
+  | { kind: "cancelled"; payload: CutCancelledEvent };
 const earlyEvents = new Map<number, EarlyJobEvent>();
 
 // Los módulos ES se ejecutan tras parsear el DOM: los elementos ya existen.
 const openBtn = document.getElementById("open-btn") as HTMLButtonElement | null;
 const addForm = document.getElementById("add-segment");
 const cutBtn = document.getElementById("cut-btn") as HTMLButtonElement | null;
+const cancelCutBtn = document.getElementById("cancel-cut-btn") as HTMLButtonElement | null;
+const mergeCheckbox = document.getElementById("merge-checkbox") as HTMLInputElement | null;
+const mergeRevealBtn = document.getElementById("merge-reveal-btn") as HTMLButtonElement | null;
 const convertBtn = document.getElementById("convert-btn") as HTMLButtonElement | null;
+const cancelConvertBtn = document.getElementById("cancel-convert-btn") as HTMLButtonElement | null;
 const convertRevealBtn = document.getElementById("convert-reveal-btn") as HTMLButtonElement | null;
+const outdirBtn = document.getElementById("outdir-btn") as HTMLButtonElement | null;
+const outdirResetBtn = document.getElementById("outdir-reset-btn") as HTMLButtonElement | null;
+const snapKfBtn = document.getElementById("snap-kf-btn") as HTMLButtonElement | null;
 const containerSelect = document.getElementById("container-select") as HTMLSelectElement | null;
 const previewModal = document.getElementById("preview-modal");
 const dropEmpty = document.getElementById("drop-empty");
@@ -60,6 +86,15 @@ openBtn?.addEventListener("click", () => void onOpen());
 convertRevealBtn?.addEventListener("click", () => {
   if (lastConvertOutput) void revealOutput(lastConvertOutput);
 });
+mergeRevealBtn?.addEventListener("click", () => {
+  if (lastMergeOutput) void revealOutput(lastMergeOutput);
+});
+cancelCutBtn?.addEventListener("click", () => void onCancelJobs());
+cancelConvertBtn?.addEventListener("click", () => void onCancelJobs());
+outdirBtn?.addEventListener("click", () => void onChooseOutputDir());
+outdirResetBtn?.addEventListener("click", onResetOutputDir);
+snapKfBtn?.addEventListener("click", onSnapToKeyframes);
+mergeCheckbox?.addEventListener("change", updateCutButtonLabel);
 dropEmpty?.addEventListener("click", () => void onOpen());
 dropEmpty?.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" || ev.key === " ") {
@@ -165,6 +200,11 @@ void listen<CutErrorEvent>("cut-error", (ev) => {
     earlyEvents.set(ev.payload.job_id, { kind: "error", payload: ev.payload });
   }
 });
+void listen<CutCancelledEvent>("cut-cancelled", (ev) => {
+  if (!applyCutCancelled(ev.payload)) {
+    earlyEvents.set(ev.payload.job_id, { kind: "cancelled", payload: ev.payload });
+  }
+});
 
 function applyCutProgress(payload: CutProgressEvent): void {
   const { job_id, percent, speed } = payload;
@@ -174,6 +214,12 @@ function applyCutProgress(payload: CutProgressEvent): void {
   if (convertJobId !== null && job_id === convertJobId) {
     setConvertStatus(`Convirtiendo… ${pct}%${speedText}`, false);
     setConvertProgress(pct);
+    return;
+  }
+
+  if (mergeJobId !== null && job_id === mergeJobId) {
+    setMergeStatus(`Uniendo… ${pct}%${speedText}`, false);
+    setMergeProgress(pct);
     return;
   }
 
@@ -203,6 +249,16 @@ function applyCutDone(payload: CutDoneEvent): boolean {
     syncBusyControls();
     return true;
   }
+  if (mergeJobId !== null && job_id === mergeJobId) {
+    setMergeStatus(`✓ ${shortName(output)} (${formatBytes(size_bytes)})`, false);
+    setMergeProgress(null);
+    lastMergeOutput = output;
+    setHidden("merge-reveal-btn", false);
+    mergeJobId = null;
+    renderSegments();
+    syncBusyControls();
+    return true;
+  }
   const row = rows.find((r) => r.jobId === job_id);
   if (row) {
     row.status = "done";
@@ -228,10 +284,54 @@ function applyCutError(payload: CutErrorEvent): boolean {
     syncBusyControls();
     return true;
   }
+  if (mergeJobId !== null && job_id === mergeJobId) {
+    setMergeStatus(`✗ ${error}`, true);
+    setMergeProgress(null);
+    lastMergeOutput = null;
+    setHidden("merge-reveal-btn", true);
+    mergeJobId = null;
+    renderSegments();
+    syncBusyControls();
+    return true;
+  }
   const row = rows.find((r) => r.jobId === job_id);
   if (row) {
     row.status = "error";
     row.error = error;
+    row.progressPct = undefined;
+    renderSegments();
+    syncBusyControls();
+    return true;
+  }
+  return false;
+}
+
+function applyCutCancelled(payload: CutCancelledEvent): boolean {
+  const { job_id } = payload;
+  if (convertJobId !== null && job_id === convertJobId) {
+    setConvertStatus("Cancelado", false);
+    setConvertProgress(null);
+    lastConvertOutput = null;
+    setHidden("convert-reveal-btn", true);
+    convertJobId = null;
+    renderSegments();
+    syncBusyControls();
+    return true;
+  }
+  if (mergeJobId !== null && job_id === mergeJobId) {
+    setMergeStatus("Cancelado", false);
+    setMergeProgress(null);
+    lastMergeOutput = null;
+    setHidden("merge-reveal-btn", true);
+    mergeJobId = null;
+    renderSegments();
+    syncBusyControls();
+    return true;
+  }
+  const row = rows.find((r) => r.jobId === job_id);
+  if (row) {
+    row.status = "cancelled";
+    row.error = undefined;
     row.progressPct = undefined;
     renderSegments();
     syncBusyControls();
@@ -246,30 +346,75 @@ function flushEarlyEvent(jobId: number): void {
   earlyEvents.delete(jobId);
   if (ev.kind === "done") {
     applyCutDone(ev.payload);
-  } else {
+  } else if (ev.kind === "error") {
     applyCutError(ev.payload);
+  } else {
+    applyCutCancelled(ev.payload);
   }
 }
 
 function isBusy(): boolean {
-  return convertJobId !== null || rows.some((r) => r.status === "running");
+  return convertJobId !== null || mergeJobId !== null || rows.some((r) => r.status === "running");
 }
 
 function syncBusyControls(): void {
   const busy = isBusy();
-  const cutBusy = rows.some((r) => r.status === "running");
+  const cutOrMergeBusy = mergeJobId !== null || rows.some((r) => r.status === "running");
   if (openBtn) openBtn.disabled = busy;
   if (divideBtn) divideBtn.disabled = busy || !video;
   if (containerSelect) containerSelect.disabled = busy;
+  if (mergeCheckbox) mergeCheckbox.disabled = busy;
+  if (outdirBtn) outdirBtn.disabled = busy;
+  if (outdirResetBtn) outdirResetBtn.disabled = busy;
+  if (snapKfBtn) snapKfBtn.disabled = busy;
+
+  setHidden("cancel-cut-btn", !cutOrMergeBusy);
+  setHidden("cancel-convert-btn", convertJobId === null);
+
   if (convertBtn) {
     const c = getContainer();
     const canConvert = !!video && !!c && c !== inputExt();
     convertBtn.disabled = busy || !canConvert;
   }
-  if (cutBtn && !cutBusy) {
+  if (cutBtn && !cutOrMergeBusy) {
     cutBtn.disabled = busy || rows.length === 0;
     updateCutButtonLabel();
   }
+}
+
+async function onCancelJobs(): Promise<void> {
+  try {
+    await cancelJobs();
+  } catch (e) {
+    showError(`No se pudo cancelar: ${String(e)}`);
+  }
+}
+
+async function onChooseOutputDir(): Promise<void> {
+  if (isBusy()) return;
+  try {
+    const selected = await open({ directory: true, multiple: false });
+    if (!selected) return;
+    outputDir = String(selected);
+    renderOutputDir();
+  } catch (e) {
+    showError(String(e));
+  }
+}
+
+function onResetOutputDir(): void {
+  if (isBusy()) return;
+  outputDir = null;
+  renderOutputDir();
+}
+
+function renderOutputDir(): void {
+  const el = document.getElementById("outdir-text");
+  if (el) {
+    el.textContent = outputDir ?? "misma carpeta que el original";
+    el.title = outputDir ?? "";
+  }
+  setHidden("outdir-reset-btn", !outputDir);
 }
 
 async function onOpen(): Promise<void> {
@@ -297,7 +442,8 @@ async function loadVideoPath(path: string): Promise<void> {
   const gen = ++loadGeneration;
   showLoading(true);
   hideError();
-  setHidden("nearest-kf", true);
+  setHidden("nearest-kf-row", true);
+  pendingKeyframeSnap = null;
   try {
     const info = await analyzeVideo(path);
     if (gen !== loadGeneration) return;
@@ -305,19 +451,25 @@ async function loadVideoPath(path: string): Promise<void> {
     rows.length = 0;
     convertJobId = null;
     lastConvertOutput = null;
+    mergeJobId = null;
+    lastMergeOutput = null;
     earlyEvents.clear();
     const hasVideoStream = video.streams.some((s) => s.codec_type === "video" && !s.attached_pic);
     renderInfo(hasVideoStream);
     renderSegments();
+    renderOutputDir();
     setHidden("drop-empty", true);
     setHidden("segment-form", false);
     setHidden("segments-section", false);
     setHidden("divide-card", false);
-    // NO reseteamos el selector: recordamos la preferencia del usuario
-    // (p.ej. MP4) para que el flujo MKV→MP4 sea directo al cargar.
+    // NO reseteamos el selector ni la carpeta destino: recordamos la preferencia del usuario.
     setConvertStatus("", false);
     setConvertProgress(null);
     setHidden("convert-reveal-btn", true);
+    setMergeStatus("", false);
+    setMergeProgress(null);
+    setHidden("merge-reveal-btn", true);
+    setHidden("merge-status-row", true);
     updateCutButtonLabel();
     updateDivideInput();
     updateDividePreview();
@@ -347,7 +499,7 @@ async function fetchKeyframesInBackground(path: string, gen: number): Promise<vo
     setText("keyframes", String(kfs.length));
     const last = rows[rows.length - 1];
     if (last) {
-      showNearestKeyframe(last.segment.start_ms, last.segment.end_ms);
+      showNearestKeyframe(last);
     }
   } catch {
     if (gen === loadGeneration) {
@@ -405,13 +557,14 @@ function onAddSegment(ev: SubmitEvent): void {
     return;
   }
 
-  rows.push({
+  const newRow: SegmentRow = {
     segment: { start_ms: startMs, end_ms: endMs, label },
     status: "pending",
     estimatedBytes: estimateBytes(startMs, endMs),
-  });
+  };
+  rows.push(newRow);
   renderSegments();
-  showNearestKeyframe(startMs, endMs);
+  showNearestKeyframe(newRow);
 
   (document.getElementById("start") as HTMLInputElement).value = "";
   (document.getElementById("end") as HTMLInputElement).value = "";
@@ -520,12 +673,15 @@ function getContainer(): string | null {
   return v ? v : null;
 }
 
-/** Actualiza la etiqueta del botón Cortar, el botón Remux y el hint según el contenedor
- *  seleccionado. Así queda evidente qué operación realizará cada botón. */
+/** Actualiza la etiqueta del botón Cortar/Unir, el botón Remux y el hint según el contenedor
+ *  y el modo seleccionado. */
 function updateCutButtonLabel(): void {
   const c = getContainer();
-  if (cutBtn && cutBtn.textContent !== "Cortando…") {
-    cutBtn.textContent = c ? `Cortar → ${c.toUpperCase()}` : "Cortar";
+  const isMerge = !!mergeCheckbox?.checked;
+  const actionVerb = isMerge ? "Unir" : "Cortar";
+  const busyText = cutBtn?.textContent;
+  if (cutBtn && busyText !== "Cortando…" && busyText !== "Uniendo…") {
+    cutBtn.textContent = c ? `${actionVerb} → ${c.toUpperCase()}` : actionVerb;
   }
   if (convertBtn) {
     const different = !!c && c !== inputExt();
@@ -536,7 +692,9 @@ function updateCutButtonLabel(): void {
   }
   setText(
     "container-hint",
-    c ? `segmentos en ${c.toUpperCase()}` : "mismo que el original"
+    c
+      ? `${isMerge ? "video unido" : "segmentos"} en ${c.toUpperCase()}`
+      : "mismo que el original"
   );
 }
 
@@ -551,17 +709,22 @@ async function onCut(): Promise<void> {
   if (!video || rows.length === 0 || isBusy()) return;
   hideError();
   const container = getContainer();
+  const isMerge = !!mergeCheckbox?.checked;
 
   // Si cambia el contenedor y hay streams incompatibles, mostramos preview.
   if (container && container !== inputExt()) {
     try {
-      const preview = await remuxPreview(video.path, container);
+      const preview = await remuxPreview(video.path, container, outputDir);
       if (!preview.all_copy) {
         showPreviewModal(
           preview,
-          () => doCut(container),
-          "Cortar segmentos con conversión de contenedor",
-          `${rows.length} segmento(s) en ${container.toUpperCase()}`
+          () => (isMerge ? doMerge(container) : doCut(container)),
+          isMerge
+            ? "Unir segmentos con conversión de contenedor"
+            : "Cortar segmentos con conversión de contenedor",
+          isMerge
+            ? `1 video unido (${rows.length} segmentos) en ${container.toUpperCase()}`
+            : `${rows.length} segmento(s) en ${container.toUpperCase()}`
         );
         return;
       }
@@ -570,11 +733,16 @@ async function onCut(): Promise<void> {
       return;
     }
   }
-  await doCut(container);
+  if (isMerge) {
+    await doMerge(container);
+  } else {
+    await doCut(container);
+  }
 }
 
 async function doCut(container: string | null): Promise<void> {
   if (!video || rows.length === 0 || isBusy()) return;
+  setHidden("merge-status-row", true);
   for (const r of rows) {
     r.status = "running";
     r.error = undefined;
@@ -593,7 +761,8 @@ async function doCut(container: string | null): Promise<void> {
     const queued = await cutSegments(
       video.path,
       rows.map((r) => r.segment),
-      container
+      container,
+      outputDir
     );
     queued.forEach((q, i) => {
       if (rows[i]) {
@@ -602,7 +771,6 @@ async function doCut(container: string | null): Promise<void> {
       }
     });
     renderSegments();
-    // Aplica cualquier evento cut-done/cut-error que haya llegado antes de resolver el invoke.
     queued.forEach((q) => flushEarlyEvent(q.job_id));
   } catch (e) {
     for (const r of rows) {
@@ -613,6 +781,38 @@ async function doCut(container: string | null): Promise<void> {
     if (cutBtn) {
       cutBtn.textContent = "Cortar";
     }
+    syncBusyControls();
+  }
+}
+
+async function doMerge(container: string | null): Promise<void> {
+  if (!video || rows.length === 0 || isBusy()) return;
+  lastMergeOutput = null;
+  setHidden("merge-reveal-btn", true);
+  setHidden("merge-status-row", false);
+  setMergeProgress(0);
+  setMergeStatus("Uniendo… 0%", false);
+  if (cutBtn) {
+    cutBtn.disabled = true;
+    cutBtn.textContent = "Uniendo…";
+  }
+  try {
+    const queued = await mergeSegments(
+      video.path,
+      rows.map((r) => r.segment),
+      container,
+      outputDir
+    );
+    mergeJobId = queued.job_id;
+    renderSegments();
+    syncBusyControls();
+    flushEarlyEvent(queued.job_id);
+  } catch (e) {
+    setMergeStatus(`✗ ${String(e)}`, true);
+    setMergeProgress(null);
+    mergeJobId = null;
+    if (cutBtn) cutBtn.textContent = "Unir";
+    renderSegments();
     syncBusyControls();
   }
 }
@@ -630,7 +830,7 @@ async function onConvert(): Promise<void> {
     return;
   }
   try {
-    const preview = await remuxPreview(video.path, container);
+    const preview = await remuxPreview(video.path, container, outputDir);
     showPreviewModal(preview, () => doConvert(container), "Convertir contenedor");
   } catch (e) {
     showError(String(e));
@@ -645,7 +845,7 @@ async function doConvert(container: string): Promise<void> {
   setConvertProgress(0);
   setConvertStatus("Convirtiendo… 0%", false);
   try {
-    const queued = await remuxRun(video.path, container);
+    const queued = await remuxRun(video.path, container, outputDir);
     convertJobId = queued.job_id;
     renderSegments();
     syncBusyControls();
@@ -722,8 +922,8 @@ function renderSegments(): void {
   setText("seg-count", String(rows.length));
 
   const busy = isBusy();
-  const cutBusy = rows.some((r) => r.status === "running");
-  if (cutBtn && !cutBusy) {
+  const cutOrMergeBusy = mergeJobId !== null || rows.some((r) => r.status === "running");
+  if (cutBtn && !cutOrMergeBusy) {
     cutBtn.disabled = busy || rows.length === 0;
     cutBtn.textContent = "Cortar";
     updateCutButtonLabel();
@@ -812,6 +1012,8 @@ function statusText(row: SegmentRow): string {
     }
     case "error":
       return row.error ? `✗ ${row.error.slice(0, 30)}` : "✗ error";
+    case "cancelled":
+      return "cancelado";
   }
 }
 
@@ -836,6 +1038,26 @@ function setConvertProgress(percent: number | null): void {
   }
 }
 
+function setMergeProgress(percent: number | null): void {
+  const bar = document.getElementById("merge-progress");
+  const fill = document.getElementById("merge-progress-fill") as HTMLElement | null;
+  if (!bar || !fill) return;
+  if (percent === null) {
+    bar.classList.add("hidden");
+    fill.style.width = "0%";
+  } else {
+    bar.classList.remove("hidden");
+    fill.style.width = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+  }
+}
+
+function setMergeStatus(msg: string, isError: boolean): void {
+  const el = document.getElementById("merge-status");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle("error", isError && msg.startsWith("✗"));
+}
+
 function shortName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
@@ -848,18 +1070,48 @@ function setConvertStatus(msg: string, isError: boolean): void {
   el.classList.toggle("error", isError && msg.startsWith("✗"));
 }
 
-function showNearestKeyframe(startMs: number, endMs: number): void {
+function showNearestKeyframe(row: SegmentRow): void {
   if (!video || video.keyframes_ms.length === 0) return;
-  const beforeStart = video.keyframes_ms.filter((k) => k <= startMs).pop() ?? 0;
-  const afterEnd =
-    video.keyframes_ms.find((k) => k >= endMs) ??
-    video.keyframes_ms[video.keyframes_ms.length - 1];
-  const hint = document.getElementById("nearest-kf");
-  if (!hint) return;
-  hint.textContent =
-    `Sin recodificar se cortaría entre keyframes: ${formatTime(beforeStart)} → ${formatTime(afterEnd)} ` +
-    `(precisión exacta solo en esos puntos).`;
-  hint.classList.remove("hidden");
+  const { start_ms, end_ms } = row.segment;
+  const bounds = findNearestKeyframes(video.keyframes_ms, start_ms, end_ms, video.duration_ms);
+  if (!bounds) return;
+
+  const { beforeStart, afterEnd } = bounds;
+  const exact = beforeStart === start_ms && afterEnd === end_ms;
+  if (exact) {
+    pendingKeyframeSnap = null;
+    setText("nearest-kf", `✓ El segmento coincide exactamente con keyframes (${formatTime(beforeStart)} → ${formatTime(afterEnd)}).`);
+    setHidden("snap-kf-btn", true);
+  } else {
+    pendingKeyframeSnap = afterEnd > beforeStart ? { row, beforeStart, afterEnd } : null;
+    setText(
+      "nearest-kf",
+      `Sin recodificar se cortaría entre keyframes: ${formatTime(beforeStart)} → ${formatTime(afterEnd)}.`
+    );
+    setHidden("snap-kf-btn", !pendingKeyframeSnap);
+  }
+  setHidden("nearest-kf-row", false);
+}
+
+function onSnapToKeyframes(): void {
+  if (!video || !pendingKeyframeSnap || isBusy()) return;
+  const { row, beforeStart, afterEnd } = pendingKeyframeSnap;
+  if (!rows.includes(row)) {
+    pendingKeyframeSnap = null;
+    setHidden("snap-kf-btn", true);
+    return;
+  }
+  row.segment.start_ms = beforeStart;
+  row.segment.end_ms = afterEnd;
+  row.estimatedBytes = estimateBytes(beforeStart, afterEnd);
+  row.status = "pending";
+  pendingKeyframeSnap = null;
+  setText(
+    "nearest-kf",
+    `✓ Segmento ajustado exactamente a keyframes (${formatTime(beforeStart)} → ${formatTime(afterEnd)}).`
+  );
+  setHidden("snap-kf-btn", true);
+  renderSegments();
 }
 
 // Helpers null-safe: si faltara un elemento (cache stale del webview), no rompen.

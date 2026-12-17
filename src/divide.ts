@@ -61,3 +61,27 @@ export function splitDurationIntoSegments(totalDurationMs: number, n: number): S
   }
   return out;
 }
+
+/** Calcula los keyframes envolventes para un corte `-c copy`:
+ *  - `beforeStart`: último keyframe <= startMs (o 0 si no hay ninguno).
+ *  - `afterEnd`: primer keyframe >= endMs (o `durationMs` / último keyframe). */
+export function findNearestKeyframes(
+  keyframesMs: number[],
+  startMs: number,
+  endMs: number,
+  durationMs?: number
+): { beforeStart: number; afterEnd: number } | null {
+  if (keyframesMs.length === 0) return null;
+  let beforeStart = 0;
+  for (const k of keyframesMs) {
+    if (k <= startMs) beforeStart = k;
+    else break;
+  }
+  const foundEnd = keyframesMs.find((k) => k >= endMs);
+  const fallbackEnd =
+    durationMs !== undefined && durationMs > keyframesMs[keyframesMs.length - 1]
+      ? durationMs
+      : keyframesMs[keyframesMs.length - 1];
+  const afterEnd = foundEnd ?? fallbackEnd;
+  return { beforeStart, afterEnd };
+}

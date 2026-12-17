@@ -53,8 +53,13 @@ export interface CutErrorEvent {
   error: string;
 }
 
+/** Payload del evento "cut-cancelled" cuando el usuario detiene un trabajo. */
+export interface CutCancelledEvent {
+  job_id: number;
+}
+
 /** Estado de un segmento durante el corte. */
-export type CutStatus = "pending" | "running" | "done" | "error";
+export type CutStatus = "pending" | "running" | "done" | "error" | "cancelled";
 
 /** Fila de la lista de segmentos con estado de corte asociado. */
 export interface SegmentRow {
