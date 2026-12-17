@@ -3,10 +3,15 @@
 // comandos y mantiene los tipos sincronizados en un solo lugar.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { RemuxPreview, Segment, VideoInfo } from "./types";
+import type { QueuedJob, RemuxPreview, Segment, VideoInfo } from "./types";
 
 export async function analyzeVideo(path: string): Promise<VideoInfo> {
   return await invoke<VideoInfo>("analyze_video", { path });
+}
+
+/** Devuelve el archivo pasado al arrancar la app (drag sobre .exe / "Abrir con"), si hubo uno. */
+export async function takeInitialFile(): Promise<string | null> {
+  return await invoke<string | null>("take_initial_file");
 }
 
 /** Corta todos los `segments` de `input`. `outputContainer`:
@@ -16,8 +21,8 @@ export async function cutSegments(
   input: string,
   segments: Segment[],
   outputContainer: string | null
-): Promise<string[]> {
-  return await invoke<string[]>("cut_segments", {
+): Promise<QueuedJob[]> {
+  return await invoke<QueuedJob[]>("cut_segments", {
     input,
     segments,
     outputContainer: outputContainer ?? null,
@@ -34,10 +39,10 @@ export async function remuxPreview(
 }
 
 /** Ejecuta el remux de `input` a `targetExt` (archivo entero, sin cortar).
- *  Devuelve la ruta de salida prevista. */
+ *  Devuelve el trabajo encolado (`job_id` + ruta de salida prevista). */
 export async function remuxRun(
   input: string,
   targetExt: string
-): Promise<string> {
-  return await invoke<string>("remux_run", { input, targetExt });
+): Promise<QueuedJob> {
+  return await invoke<QueuedJob>("remux_run", { input, targetExt });
 }

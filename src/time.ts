@@ -1,27 +1,40 @@
 // Utilidades de tiempo: parsear texto del usuario a ms y formatear ms a texto.
-// Acepta "SS.mmm", "MM:SS.mmm", "HH:MM:SS.mmm" o un entero en milisegundos.
+// Acepta "SS", "SS.mmm", "MM:SS(.mmm)" o "HH:MM:SS(.mmm)". Rechaza texto inválido.
+
+const INT_RE = /^\d+$/;
+const SEC_RE = /^\d+(?:\.\d+)?$/;
 
 export function parseTime(input: string): number | null {
   const s = input.trim();
   if (!s) return null;
 
-  // Entero puro → milisegundos.
-  if (/^\d+$/.test(s)) return parseInt(s, 10);
-
   const parts = s.split(":").map((p) => p.trim());
+  if (parts.some((p) => !p)) return null;
+
   let h = 0;
   let m = 0;
   let sec = 0;
 
   if (parts.length === 3) {
-    h = parseInt(parts[0], 10) || 0;
-    m = parseInt(parts[1], 10) || 0;
-    sec = parseFloat(parts[2]) || 0;
+    if (!INT_RE.test(parts[0]) || !INT_RE.test(parts[1]) || !SEC_RE.test(parts[2])) {
+      return null;
+    }
+    h = parseInt(parts[0], 10);
+    m = parseInt(parts[1], 10);
+    sec = parseFloat(parts[2]);
+    if (m >= 60 || sec >= 60) return null;
   } else if (parts.length === 2) {
-    m = parseInt(parts[0], 10) || 0;
-    sec = parseFloat(parts[1]) || 0;
+    if (!INT_RE.test(parts[0]) || !SEC_RE.test(parts[1])) {
+      return null;
+    }
+    m = parseInt(parts[0], 10);
+    sec = parseFloat(parts[1]);
+    if (sec >= 60) return null;
   } else if (parts.length === 1) {
-    sec = parseFloat(parts[0]) || 0;
+    if (!SEC_RE.test(parts[0])) {
+      return null;
+    }
+    sec = parseFloat(parts[0]);
   } else {
     return null;
   }
@@ -32,8 +45,9 @@ export function parseTime(input: string): number | null {
 
 export function formatTime(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "00:00.000";
-  const totalSec = Math.floor(ms / 1000);
-  const msPart = ms % 1000;
+  const rounded = Math.round(ms);
+  const totalSec = Math.floor(rounded / 1000);
+  const msPart = rounded % 1000;
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;

@@ -18,10 +18,16 @@
       <section id="loading" class="hidden message">Analizando…</section>
       <p id="error" class="error hidden"></p>
 
+      <section id="drop-empty" class="drop-empty" role="button" tabindex="0">
+        <p class="drop-title">Arrastra un video aquí</p>
+        <p class="hint">o haz clic para elegir un archivo (MP4, MKV, MOV, TS, AVI, WebM…)</p>
+      </section>
+
       <section id="info" class="info hidden">
         <div class="info-grid">
           <div><span class="label">Duración</span><span id="duration" class="value"></span></div>
           <div><span class="label">Contenedor</span><span id="container" class="value"></span></div>
+          <div><span class="label">Tamaño</span><span id="size" class="value"></span></div>
           <div><span class="label">Keyframes</span><span id="keyframes" class="value"></span></div>
         </div>
         <div class="streams-wrap">
@@ -52,6 +58,22 @@
         <p id="form-error" class="error hidden"></p>
       </section>
 
+      <section id="divide-card" class="hidden">
+        <h2>Dividir en partes</h2>
+        <div class="divide-row">
+          <label class="divide-mode"><input type="radio" name="divide-mode" value="count" checked /> N partes iguales</label>
+          <label class="divide-mode"><input type="radio" name="divide-mode" value="size" /> Tamaño máx. por parte</label>
+        </div>
+        <div class="divide-row">
+          <label class="container-label">
+            <span id="divide-input-label">Nº de partes</span>
+            <input id="divide-input" type="number" min="2" step="1" value="2" />
+          </label>
+          <button id="divide-btn" type="button">Dividir</button>
+          <span id="divide-hint" class="hint"></span>
+        </div>
+      </section>
+
       <section id="segments-section" class="hidden">
         <div class="seg-header">
           <h2>Segmentos (<span id="seg-count">0</span>)</h2>
@@ -74,7 +96,7 @@
       <!-- Modal de preview de conversión -->
       <section id="preview-modal" class="modal hidden">
         <div class="modal-card">
-          <h2>Preview de conversión</h2>
+          <h2 id="preview-title">Preview de conversión</h2>
           <p id="preview-output" class="hint"></p>
           <p id="preview-warning" class="error hidden"></p>
           <ul id="preview-streams"></ul>
@@ -84,6 +106,12 @@
           </div>
         </div>
       </section>
+      <!-- Overlay de drag & drop sobre la ventana -->
+      <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+        <div class="drop-overlay-card">
+          <p id="drop-overlay-text">Suelta el video para abrirlo</p>
+        </div>
+      </div>
     </main>
   </body>
 </html>

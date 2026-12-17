@@ -7,12 +7,14 @@ export interface StreamInfo {
   codec_type: string; // "video" | "audio" | "subtitle"
   codec_name: string; // "h264", "hevc", "av1", "aac", "opus"...
   language: string | null;
+  attached_pic?: boolean;
 }
 
 export interface VideoInfo {
   path: string;
   duration_ms: number;
   container: string;
+  size_bytes: number;
   streams: StreamInfo[];
   keyframes_ms: number[];
 }
@@ -23,8 +25,22 @@ export interface Segment {
   label: string | null;
 }
 
+/** Trabajo encolado devuelto por `cut_segments` y `remux_run`. */
+export interface QueuedJob {
+  job_id: number;
+  output: string;
+}
+
+/** Payload del evento "cut-done" (con ID único y tamaño real del archivo generado). */
+export interface CutDoneEvent {
+  job_id: number;
+  output: string;
+  size_bytes: number;
+}
+
 /** Payload del evento "cut-error" emitido por el worker de Rust. */
 export interface CutErrorEvent {
+  job_id: number;
   output: string;
   error: string;
 }
@@ -35,9 +51,14 @@ export type CutStatus = "pending" | "running" | "done" | "error";
 /** Fila de la lista de segmentos con estado de corte asociado. */
 export interface SegmentRow {
   segment: Segment;
+  jobId?: number;
   output?: string;
   status: CutStatus;
   error?: string;
+  /** Tamaño estimado (bytes) para corte sin recodificar. */
+  estimatedBytes?: number;
+  /** Tamaño real (bytes) tras el corte (del evento cut-done). */
+  actualBytes?: number;
 }
 
 /** Vista de un stream en el preview de remux (espejo de commands/convert.rs). */

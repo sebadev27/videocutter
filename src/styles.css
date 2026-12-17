@@ -122,10 +122,11 @@ button {
   border-color: #4f46e5;
   font-weight: 500;
 }
-button:hover { background: #4338ca; border-color: #4338ca; }
-button:active { background: #3730a3; }
+button:hover:not(:disabled) { background: #4338ca; border-color: #4338ca; }
+button:active:not(:disabled) { background: #3730a3; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.secondary { background: #fff; color: #374151; border-color: #d1d5db; }
-button.secondary:hover { background: #f3f4f6; }
+button.secondary:hover:not(:disabled) { background: #f3f4f6; }
 
 #segment-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .seg-item {
@@ -152,6 +153,15 @@ button.secondary:hover { background: #f3f4f6; }
 
 .remux-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 
+/* Tarjeta Dividir */
+#divide-card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 20px; }
+#divide-card h2 { margin: 0 0 12px; }
+.divide-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; }
+.divide-row:last-child { margin-bottom: 0; }
+.divide-mode { display: flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; }
+#divide-input { width: 90px; }
+#divide-input-label { text-transform: none; letter-spacing: 0; font-size: 14px; }
+
 .status { font-size: 12px; padding: 4px 10px; border-radius: 999px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .status-pending { background: #f3f4f6; color: #6b7280; }
 .status-running { background: #eef2ff; color: #4338ca; }
@@ -163,6 +173,42 @@ select { font-family: inherit; font-size: 14px; border-radius: 8px; border: 1px 
 select:focus { border-color: #6366f1; }
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 50; }
 .modal-card { background: #fff; border-radius: 14px; padding: 22px 24px; max-width: 520px; width: calc(100% - 32px); box-shadow: 0 20px 50px rgba(0,0,0,0.3); }
+
+/* Zona inicial y overlay de drag & drop */
+.drop-empty {
+  border: 2px dashed #c7d2fe;
+  background: #fff;
+  border-radius: 14px;
+  padding: 56px 24px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.drop-empty:hover { border-color: #6366f1; background: #eef2ff; }
+.drop-empty .drop-title { margin: 0; font-size: 18px; font-weight: 600; color: #3730a3; }
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(79, 70, 229, 0.18);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+  pointer-events: none;
+}
+.drop-overlay-card {
+  background: #fff;
+  border: 2px dashed #4f46e5;
+  border-radius: 16px;
+  padding: 32px 48px;
+  font-size: 18px;
+  font-weight: 600;
+  color: #3730a3;
+  box-shadow: 0 20px 50px rgba(0,0,0,0.2);
+}
+.drop-overlay-card p { margin: 0; }
 .modal-card h2 { margin: 0 0 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 #preview-streams { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; }
@@ -174,7 +220,12 @@ select:focus { border-color: #6366f1; }
 
 @media (prefers-color-scheme: dark) {
   select { background: #2a2b2e; color: #e5e7eb; border-color: #3a3b3f; }
+  #divide-card { background: #242528; border-color: #34363b; }
   .modal-card { background: #242528; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
+  .drop-empty { background: #242528; border-color: #4338ca; }
+  .drop-empty:hover { background: #1e2438; border-color: #818cf8; }
+  .drop-empty .drop-title { color: #c7d2fe; }
+  .drop-overlay-card { background: #242528; border-color: #818cf8; color: #c7d2fe; }
 }
 
 #open-btn { font-weight: 600; }

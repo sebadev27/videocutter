@@ -1,45 +1,111 @@
-// === commands/jobs.rs: comando de corte + worker de la cola ===
+// === commands/jobs.rs: comando de corte + worker secuencial sobre canal mpsc ===
 //
-// CONCEPTO RUST: tarea en background con `tauri::async_runtime::spawn` y
-// eventos vía `app.emit`. El comando `cut_segments` devuelve enseguida (no
-// bloquea la GUI); un worker drena la cola secuencialmente y notifica al
-// frontend con eventos "cut-done" / "cut-error".
-//
-// El worker es compartido por cortes y remux: ambos encolan `Job` y llaman a
-// `ensure_worker` para arrancarlo si no estaba corriendo.
+// Usa un canal `tokio::sync::mpsc::unbounded_channel` con un único worker
+// persistente que consume trabajos FIFO sin condiciones de carrera.
+// Cada trabajo recibe un `job_id` único y notifica su finalización con eventos
+// "cut-done" / "cut-error".
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
+use tokio::sync::mpsc;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::ffmpeg::{command_builder, compat, runner};
-use crate::jobs::queue::{Job, JobQueue};
+use crate::jobs::queue::Job;
 use crate::models::{ExportProfile, Segment};
 
 /// Estado compartido de la aplicación, inyectado por Tauri vía `.manage()`.
 #[derive(Default)]
 pub struct AppState {
-    pub queue: JobQueue,
-    /// `AtomicBool` (dentro de `Arc` para compartirlo con el worker) que evita
-    /// lanzar varios workers a la vez.
-    pub worker_running: Arc<AtomicBool>,
+    next_job_id: AtomicU64,
+    worker_tx: Mutex<Option<mpsc::UnboundedSender<Job>>>,
+    /// Ruta de archivo pasada como argumento al iniciar la app (p.ej. al
+    /// arrastrar un video sobre `VideoCutter.exe` o usar "Abrir con").
+    initial_file: Mutex<Option<String>>,
+}
+
+impl AppState {
+    pub fn with_initial_file(initial_file: Option<String>) -> Self {
+        Self {
+            next_job_id: AtomicU64::new(0),
+            worker_tx: Mutex::new(None),
+            initial_file: Mutex::new(initial_file),
+        }
+    }
+
+    /// Genera un identificador único monotónico (> 0) para cada trabajo.
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_job_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Encola un trabajo en el worker persistente (arrancándolo si aún no existe
+    /// o si el canal se cerró inesperadamente). Sin condición de carrera.
+    pub(crate) fn submit(&self, app: &tauri::AppHandle, ffmpeg: &str, job: Job) -> AppResult<()> {
+        let mut guard = self
+            .worker_tx
+            .lock()
+            .map_err(|e| AppError::Other(format!("Mutex envenenado: {e}")))?;
+
+        let needs_spawn = match guard.as_ref() {
+            Some(tx) => tx.is_closed(),
+            None => true,
+        };
+        if needs_spawn {
+            let (tx, rx) = mpsc::unbounded_channel::<Job>();
+            let app2 = app.clone();
+            let ffmpeg2 = ffmpeg.to_string();
+            tauri::async_runtime::spawn(async move {
+                worker_loop(rx, app2, ffmpeg2).await;
+            });
+            *guard = Some(tx);
+        }
+
+        guard
+            .as_ref()
+            .expect("worker_tx inicializado")
+            .send(job)
+            .map_err(|_| AppError::Other("No se pudo enviar el trabajo al worker.".into()))
+    }
+}
+
+/// Respuesta al encolar un trabajo: ID único + ruta de salida asignada.
+#[derive(Serialize, Clone)]
+pub struct QueuedJob {
+    pub job_id: u64,
+    pub output: String,
 }
 
 /// Evento de error, serializado a JSON para el frontend.
 #[derive(Serialize, Clone)]
 pub struct CutErrorEvent {
+    pub job_id: u64,
     pub output: String,
     pub error: String,
 }
 
+/// Evento de éxito: ID + ruta de salida + tamaño real del archivo generado (bytes).
+#[derive(Serialize, Clone)]
+pub struct CutDoneEvent {
+    pub job_id: u64,
+    pub output: String,
+    pub size_bytes: u64,
+}
+
+/// Devuelve (y consume) la ruta del video pasada al iniciar la aplicación
+/// (arrastrar sobre el `.exe` o "Abrir con"). Devuelve `None` si no hubo archivo.
+#[tauri::command]
+pub fn take_initial_file(state: tauri::State<'_, AppState>) -> Option<String> {
+    state.initial_file.lock().ok().and_then(|mut slot| slot.take())
+}
+
 /// Corta todos los `segments` de `input`. Si `output_container` es None o
-/// coincide con el contenedor del input, corta con `-c copy` preservando el
-/// contenedor. Si difiere, aplica remux por stream (copia lo compatible,
-/// transcodifica lo incompatible) según un `CompatReport` construido vía
-/// ffprobe. Devuelve las rutas de salida en orden.
+/// coincide (case-insensitive) con el contenedor del input, corta con `-c copy`
+/// preservando el contenedor. Si difiere, aplica remux por stream según un
+/// `CompatReport`. Devuelve los trabajos encolados (`job_id` + `output`) en orden.
 #[tauri::command]
 pub async fn cut_segments(
     app: tauri::AppHandle,
@@ -47,83 +113,91 @@ pub async fn cut_segments(
     input: String,
     segments: Vec<Segment>,
     output_container: Option<String>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<Vec<QueuedJob>> {
     if segments.is_empty() {
-        return Err(crate::error::AppError::Other(
-            "No hay segmentos para cortar.".into(),
-        ));
+        return Err(AppError::Other("No hay segmentos para cortar.".into()));
+    }
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.start_ms >= seg.end_ms {
+            return Err(AppError::Other(format!(
+                "Segmento #{} inválido: el inicio debe ser menor que el fin.",
+                i + 1
+            )));
+        }
     }
 
     let ffmpeg = resolve_ffmpeg(&app);
 
-    // Determina la extensión de salida y si hay cambio de contenedor.
+    // Determina la extensión de salida normalizada a minúsculas y si hay cambio.
     let input_ext = std::path::Path::new(&input)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("mp4")
-        .to_string();
-    let (out_ext, changed) = match &output_container {
-        Some(c) if !c.is_empty() && c != &input_ext => (c.clone(), true),
+        .to_ascii_lowercase();
+    let (out_ext, changed) = match output_container
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+    {
+        Some(c) if !c.is_empty() && c != input_ext => (c, true),
         _ => (input_ext.clone(), false),
     };
 
-    // Si hay cambio de contenedor, analizamos una vez el input y construimos
-    // el report de compatibilidad para el destino.
+    // Si hay cambio de contenedor, analizamos solo metadatos (sin escanear keyframes).
     let report: Option<compat::CompatReport> = if changed {
         let ffprobe = crate::commands::ffprobe::resolve_ffprobe(&app);
-        let info = crate::ffmpeg::probe::analyze(&input, &ffprobe).await?;
+        let info = crate::ffmpeg::probe::analyze_metadata(&input, &ffprobe).await?;
         Some(compat::CompatReport::for_target(&info, &out_ext))
     } else {
         None
     };
 
-    // Si el report es all_copy, no hace falta remux per-stream: vale `-c copy`
-    // con la nueva extensión. Solo usamos el report si tiene streams incompatibles.
+    // Si el report es all_copy, vale `-c copy` con la nueva extensión.
+    // Solo usamos el report per-stream si hay streams que transcodificar o dropear.
     let report_for_jobs = report.filter(|r| !r.all_copy);
 
-    let mut outputs = Vec::with_capacity(segments.len());
+    let mut used_outputs: HashSet<String> = HashSet::with_capacity(segments.len());
+    let mut queued = Vec::with_capacity(segments.len());
     for (i, seg) in segments.iter().enumerate() {
-        let out = command_builder::build_output_path_with_ext(&input, seg, i, &out_ext);
-        state.queue.enqueue(Job::Cut {
-            input: input.clone(),
-            output: out.clone(),
-            segment: seg.clone(),
-            profile: ExportProfile::Copy,
-            report: report_for_jobs.clone(),
-        })?;
-        outputs.push(out);
-    }
-
-    ensure_worker(&app, &state, &ffmpeg);
-    Ok(outputs)
-}
-
-/// Arranca el worker si no hay uno corriendo ya. `compare_exchange` atómico:
-/// si `worker_running` era false, lo pone true y devuelve Ok → lanzamos.
-/// Compartido por `cut_segments` y `remux_run` (en commands/convert.rs).
-pub(crate) fn ensure_worker(app: &tauri::AppHandle, state: &AppState, ffmpeg: &str) {
-    if state
-        .worker_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        let queue = state.queue.clone();
-        let running = state.worker_running.clone();
-        let app2 = app.clone();
-        let ffmpeg2 = ffmpeg.to_string();
-        tauri::async_runtime::spawn(async move {
-            drain_queue(queue, app2, ffmpeg2).await;
-            running.store(false, Ordering::SeqCst);
+        let out = command_builder::build_unique_output_path_with_ext(
+            &input,
+            seg,
+            i,
+            &out_ext,
+            &mut used_outputs,
+        );
+        let job_id = state.next_id();
+        state.submit(
+            &app,
+            &ffmpeg,
+            Job::Cut {
+                job_id,
+                input: input.clone(),
+                output: out.clone(),
+                segment: seg.clone(),
+                profile: ExportProfile::Copy,
+                report: report_for_jobs.clone(),
+            },
+        )?;
+        queued.push(QueuedJob {
+            job_id,
+            output: out,
         });
     }
+
+    Ok(queued)
 }
 
-/// Drena la cola: saca jobs uno a uno, lanza ffmpeg, emite eventos.
-/// Maneja `Job::Cut` (con build_cut_args) y `Job::Remux` (con build_remux_args).
-async fn drain_queue(queue: JobQueue, app: tauri::AppHandle, ffmpeg: String) {
-    while let Some(job) = queue.pop() {
-        let (output, args) = match job {
+/// Worker secuencial: recibe trabajos por el canal uno a uno, lanza ffmpeg y
+/// emite eventos al frontend.
+async fn worker_loop(
+    mut rx: mpsc::UnboundedReceiver<Job>,
+    app: tauri::AppHandle,
+    ffmpeg: String,
+) {
+    while let Some(job) = rx.recv().await {
+        let (job_id, output, args) = match job {
             Job::Cut {
+                job_id,
                 input,
                 output,
                 segment,
@@ -134,25 +208,36 @@ async fn drain_queue(queue: JobQueue, app: tauri::AppHandle, ffmpeg: String) {
                     Some(r) => command_builder::build_cut_remux_args(&input, &output, &segment, &r),
                     None => command_builder::build_cut_args(&input, &output, &segment, &profile),
                 };
-                (output, a)
+                (job_id, output, a)
             }
             Job::Remux {
+                job_id,
                 input,
                 output,
                 report,
             } => {
                 let a = command_builder::build_remux_args(&input, &output, &report);
-                (output, a)
+                (job_id, output, a)
             }
         };
+
         match runner::run_ffmpeg(&ffmpeg, args).await {
             Ok(()) => {
-                let _ = app.emit("cut-done", output.clone());
+                let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                let _ = app.emit(
+                    "cut-done",
+                    CutDoneEvent {
+                        job_id,
+                        output,
+                        size_bytes,
+                    },
+                );
             }
             Err(e) => {
                 let _ = app.emit(
                     "cut-error",
                     CutErrorEvent {
+                        job_id,
                         output,
                         error: e.to_string(),
                     },

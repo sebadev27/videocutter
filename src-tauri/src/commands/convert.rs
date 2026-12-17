@@ -10,22 +10,21 @@
 // Reanalizar en remux_run es barato (un ffprobe) y evita round-trip del report.
 
 use serde::Serialize;
-use tauri::Manager;
 
 use crate::commands::ffprobe::resolve_ffprobe;
-use crate::commands::jobs::{ensure_worker, resolve_ffmpeg, AppState};
+use crate::commands::jobs::{resolve_ffmpeg, AppState, QueuedJob};
 use crate::error::AppResult;
 use crate::ffmpeg::{command_builder, compat, probe};
 use crate::jobs::queue::Job;
 
 /// Vista de un stream para el preview (serializada al frontend).
 #[derive(Serialize)]
-struct StreamActionView {
-    index: u32,
-    codec_type: String,
-    codec_name: String,
+pub struct StreamActionView {
+    pub index: u32,
+    pub codec_type: String,
+    pub codec_name: String,
     /// "copy" | "transcode:<codec>" | "drop"
-    action: String,
+    pub action: String,
 }
 
 /// Preview del remux: ruta de salida prevista + acciones por stream + banderas.
@@ -38,17 +37,18 @@ pub struct RemuxPreview {
 }
 
 /// Devuelve un preview de qué ocurriría al reenvolver `input` a `target_ext`.
-/// No ejecuta ffmpeg. `target_ext`: "mp4" | "mkv" | "ts".
+/// No ejecuta ffmpeg y no escanea keyframes (solo metadatos de streams).
 #[tauri::command]
 pub async fn remux_preview(
     app: tauri::AppHandle,
     input: String,
     target_ext: String,
 ) -> AppResult<RemuxPreview> {
+    let ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let ffprobe = resolve_ffprobe(&app);
-    let info = probe::analyze(&input, &ffprobe).await?;
-    let report = compat::CompatReport::for_target(&info, &target_ext);
-    let output_path = command_builder::build_remux_output_path(&input, &target_ext);
+    let info = probe::analyze_metadata(&input, &ffprobe).await?;
+    let report = compat::CompatReport::for_target(&info, &ext);
+    let output_path = command_builder::build_remux_output_path(&input, &ext);
 
     let streams = info
         .streams
@@ -74,28 +74,34 @@ pub async fn remux_preview(
     })
 }
 
-/// Ejecuta el remux de `input` a `target_ext`. Reanaliza (ffprobe) para
-/// reconstruir el report, encola un Job::Remux y arranca el worker.
-/// Devuelve la ruta de salida prevista.
+/// Ejecuta el remux de `input` a `target_ext`. Reanaliza solo metadatos,
+/// encola un Job::Remux en el worker secuencial y devuelve `QueuedJob`
+/// (`job_id` + ruta de salida prevista).
 #[tauri::command]
 pub async fn remux_run(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     input: String,
     target_ext: String,
-) -> AppResult<String> {
+) -> AppResult<QueuedJob> {
+    let ext = target_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let ffprobe = resolve_ffprobe(&app);
-    let info = probe::analyze(&input, &ffprobe).await?;
-    let report = compat::CompatReport::for_target(&info, &target_ext);
-    let output = command_builder::build_remux_output_path(&input, &target_ext);
-
-    state.queue.enqueue(Job::Remux {
-        input: input.clone(),
-        output: output.clone(),
-        report,
-    })?;
+    let info = probe::analyze_metadata(&input, &ffprobe).await?;
+    let report = compat::CompatReport::for_target(&info, &ext);
+    let output = command_builder::build_remux_output_path(&input, &ext);
+    let job_id = state.next_id();
 
     let ffmpeg = resolve_ffmpeg(&app);
-    ensure_worker(&app, &state, &ffmpeg);
-    Ok(output)
+    state.submit(
+        &app,
+        &ffmpeg,
+        Job::Remux {
+            job_id,
+            input: input.clone(),
+            output: output.clone(),
+            report,
+        },
+    )?;
+
+    Ok(QueuedJob { job_id, output })
 }

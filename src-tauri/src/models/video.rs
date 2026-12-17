@@ -18,6 +18,9 @@ pub struct StreamInfo {
     pub codec_type: String, // "video" | "audio" | "subtitle"
     pub codec_name: String, // "h264", "hevc", "av1", "aac", "opus"...
     pub language: Option<String>,
+    /// True cuando es una carátula/miniatura embebida (`disposition.attached_pic == 1`).
+    #[serde(default)]
+    pub attached_pic: bool,
 }
 
 /// Información completa de un archivo de video, obtenida vía ffprobe.
@@ -27,6 +30,9 @@ pub struct VideoInfo {
     pub path: String,
     pub duration_ms: u64,
     pub container: String, // "mp4", "mkv", "mov"...
+    /// Tamaño del archivo en bytes (vía `std::fs::metadata`). Sirve para
+    /// estimar el tamaño de los cortes sin recodificar (bitrate se preserva).
+    pub size_bytes: u64,
     pub streams: Vec<StreamInfo>,
     /// Posiciones de los keyframes (en ms). Sirven para mostrar al usuario
     /// la precisión real de un corte sin recodificar (Fase 3+).

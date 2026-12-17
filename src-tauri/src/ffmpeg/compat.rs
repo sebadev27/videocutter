@@ -54,10 +54,11 @@ impl CompatReport {
 
         for s in &video.streams {
             let a = action_for_stream(s, target);
-            if matches!(s.codec_type.as_str(), "video") {
-                if !a.is_copy() {
-                    needs_video_reencode = true;
-                }
+            if matches!(s.codec_type.as_str(), "video")
+                && !s.attached_pic
+                && matches!(a, Action::Transcode(_))
+            {
+                needs_video_reencode = true;
             }
             if !a.is_copy() {
                 all_copy = false;
@@ -75,7 +76,7 @@ impl CompatReport {
 
 /// Clasifica un único stream frente al contenedor destino.
 fn action_for_stream(s: &StreamInfo, target: &str) -> Action {
-    match target {
+    match target.to_ascii_lowercase().as_str() {
         "mp4" => action_for_mp4(s),
         "mkv" => action_for_mkv(s),
         "ts" | "mpegts" => action_for_ts(s),
@@ -90,6 +91,11 @@ fn action_for_stream(s: &StreamInfo, target: &str) -> Action {
 // subtítulos solo mov_text (tx3g). ASS/SRT/PGS/VobSub NO van en copy.
 
 fn action_for_mp4(s: &StreamInfo) -> Action {
+    if s.attached_pic {
+        // Carátulas/miniaturas embebidas (mjpeg/png) se descartan para no
+        // disparar recodificación de video ni fallos de muxing.
+        return Action::Drop;
+    }
     match s.codec_type.as_str() {
         "video" => match s.codec_name.as_str() {
             "h264" | "hevc" | "av1" | "mpeg4" | "mpeg2video" => Action::Copy,
@@ -106,10 +112,10 @@ fn action_for_mp4(s: &StreamInfo) -> Action {
             _ => Action::Transcode("aac"),
         },
         "subtitle" => match s.codec_name.as_str() {
+            // Ya están en formato nativo de MP4 → copiar directamente.
+            "mov_text" | "tx3g" => Action::Copy,
             // Subs de texto → convertir a mov_text (transcodificación trivial).
-            "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "mov_text" | "tx3g" => {
-                Action::Transcode("mov_text")
-            }
+            "ass" | "ssa" | "subrip" | "srt" | "webvtt" => Action::Transcode("mov_text"),
             // Subs de imagen (PGS, VobSub, DVB) → no convertibles sin OCR.
             _ => Action::Drop,
         },
@@ -123,6 +129,9 @@ fn action_for_mp4(s: &StreamInfo) -> Action {
 // Caso especial: si el origen ya es MKV, `Copy` para todo.
 
 fn action_for_mkv(s: &StreamInfo) -> Action {
+    if s.attached_pic {
+        return Action::Drop;
+    }
     match s.codec_type.as_str() {
         "video" | "audio" => Action::Copy,
         // ASS/SRT/PGS/VobSub todos van en MKV.
@@ -137,9 +146,12 @@ fn action_for_mkv(s: &StreamInfo) -> Action {
 // audio. Subs DVB van en copy; subs de texto (ASS/SRT) no son nativos de TS.
 
 fn action_for_ts(s: &StreamInfo) -> Action {
+    if s.attached_pic {
+        return Action::Drop;
+    }
     match s.codec_type.as_str() {
         "video" => match s.codec_name.as_str() {
-            "h264" | "hevc" | "mpeg2video" | "av1" => Action::Copy,
+            "h264" | "hevc" | "mpeg2video" => Action::Copy,
             _ => Action::Transcode("libx264"),
         },
         "audio" => match s.codec_name.as_str() {
@@ -168,6 +180,7 @@ mod tests {
             codec_type: "video".into(),
             codec_name: codec.into(),
             language: None,
+            attached_pic: false,
         }
     }
     fn astream(index: u32, codec: &str) -> StreamInfo {
@@ -176,6 +189,7 @@ mod tests {
             codec_type: "audio".into(),
             codec_name: codec.into(),
             language: None,
+            attached_pic: false,
         }
     }
     fn sstream(index: u32, codec: &str) -> StreamInfo {
@@ -184,6 +198,7 @@ mod tests {
             codec_type: "subtitle".into(),
             codec_name: codec.into(),
             language: None,
+            attached_pic: false,
         }
     }
 
@@ -192,6 +207,7 @@ mod tests {
             path: "x".into(),
             duration_ms: 1000,
             container: "matroska".into(),
+            size_bytes: 1_000_000,
             streams,
             keyframes_ms: vec![0],
         }
@@ -260,6 +276,32 @@ mod tests {
         let r = CompatReport::for_target(&v, "mp4");
         assert!(r.all_copy);
         assert!(!r.needs_video_reencode);
+    }
+
+    #[test]
+    fn mp4_attached_pic_se_dropea_sin_reencode_video() {
+        let cover = StreamInfo {
+            index: 2,
+            codec_type: "video".into(),
+            codec_name: "mjpeg".into(),
+            language: None,
+            attached_pic: true,
+        };
+        let v = video_with(vec![vstream(0, "h264"), astream(1, "aac"), cover]);
+        let r = CompatReport::for_target(&v, "mp4");
+        assert_eq!(r.actions[0].1, Action::Copy);
+        assert_eq!(r.actions[1].1, Action::Copy);
+        assert_eq!(r.actions[2].1, Action::Drop);
+        assert!(!r.needs_video_reencode);
+        assert!(!r.all_copy);
+    }
+
+    #[test]
+    fn mp4_mov_text_se_copia() {
+        let v = video_with(vec![vstream(0, "h264"), sstream(1, "mov_text")]);
+        let r = CompatReport::for_target(&v, "mp4");
+        assert_eq!(r.actions[1].1, Action::Copy);
+        assert!(r.all_copy);
     }
 }
 

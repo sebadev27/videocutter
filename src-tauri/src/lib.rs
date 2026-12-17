@@ -18,17 +18,24 @@ use commands::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Si se arrastró un video sobre el .exe o se abrió con "Abrir con",
+    // Windows pasa la ruta como primer argumento CLI.
+    let initial_file = std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-') && std::path::Path::new(arg).is_file());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // Plugin de diálogos nativos (abrir/guardar archivo). El frontend
         // lo usa vía `@tauri-apps/plugin-dialog`.
         .plugin(tauri_plugin_dialog::init())
         // `.manage()` registra estado compartido accesible desde los comandos
-        // vía `tauri::State<T>`. Aquí inyectamos la cola de trabajos.
-        .manage(AppState::default())
+        // vía `tauri::State<T>`. Aquí inyectamos la cola de trabajos y el archivo inicial.
+        .manage(AppState::with_initial_file(initial_file))
         // `generate_handler!` registra todos los comandos invocables desde JS.
         .invoke_handler(tauri::generate_handler![
             commands::ffprobe::analyze_video,
+            commands::jobs::take_initial_file,
             commands::jobs::cut_segments,
             commands::convert::remux_preview,
             commands::convert::remux_run,

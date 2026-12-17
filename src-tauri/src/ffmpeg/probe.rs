@@ -12,6 +12,7 @@
 //   2) `-show_packets` (solo stream de video): para hallar keyframes (flag "K").
 
 use std::collections::HashMap;
+use std::process::Stdio;
 
 use serde::Deserialize;
 use tokio::process::Command;
@@ -19,57 +20,81 @@ use tokio::process::Command;
 use crate::error::{AppError, AppResult};
 use crate::models::{StreamInfo, VideoInfo};
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn ffprobe_cmd(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 // --- Modelos del JSON de ffprobe --------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
+    #[serde(default)]
     streams: Vec<FfprobeStream>,
+    #[serde(default)]
     format: FfprobeFormat,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     index: u32,
+    #[serde(default)]
     codec_type: String,
+    #[serde(default)]
     codec_name: String,
     // `tags` es un mapa libre (lenguaje, título, etc.). Puede faltar.
     #[serde(default)]
     tags: Option<HashMap<String, String>>,
+    #[serde(default)]
+    disposition: Option<FfprobeDisposition>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct FfprobeFormat {
     // ffprobe entrega la duración como string "123.456" (segundos).
+    #[serde(default)]
     duration: Option<String>,
-    // "mov,mp4,m4a,3gp,3g2,mj2" para un mp4. Tomamos el primero.
+    // "mov,mp4,m4a,3gp,3g2,mj2" para un mp4.
+    #[serde(default)]
     format_name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FfprobePackets {
-    packets: Vec<FfprobePacket>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FfprobePacket {
-    pts_time: Option<String>,
-    // "K_" si es keyframe, "D_" si no. Buscamos la 'K'.
-    flags: Option<String>,
 }
 
 // --- API pública -------------------------------------------------------------
 
-/// Analiza `path` con ffprobe y devuelve un `VideoInfo` completo.
+/// Analiza `path` con ffprobe y devuelve un `VideoInfo` completo (incluye keyframes).
 /// `ffprobe_exe` es la ruta al binario empaquetado (resuelta por el llamador).
 pub async fn analyze(path: &str, ffprobe_exe: &str) -> AppResult<VideoInfo> {
+    let mut info = analyze_metadata(path, ffprobe_exe).await?;
+    info.keyframes_ms = keyframes(path, ffprobe_exe).await.unwrap_or_default();
+    Ok(info)
+}
+
+/// Analiza solo los metadatos de contenedor y streams (SIN escanear keyframes).
+/// Mucho más rápido para `remux_preview`, `remux_run` y `cut_segments`, que no
+/// necesitan la lista completa de keyframes.
+pub async fn analyze_metadata(path: &str, ffprobe_exe: &str) -> AppResult<VideoInfo> {
     let (streams, duration_ms, container) = probe_streams(path, ffprobe_exe).await?;
-    let keyframes_ms = keyframes(path, ffprobe_exe).await.unwrap_or_default();
+    // Tamaño del archivo via std::fs (más fiable que ffprobe format.size).
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(VideoInfo {
         path: path.to_string(),
         duration_ms,
         container,
+        size_bytes,
         streams,
-        keyframes_ms,
+        keyframes_ms: Vec::new(),
     })
 }
 
@@ -80,7 +105,7 @@ async fn probe_streams(
     path: &str,
     ffprobe_exe: &str,
 ) -> AppResult<(Vec<StreamInfo>, u64, String)> {
-    let out = Command::new(ffprobe_exe)
+    let out = ffprobe_cmd(ffprobe_exe)
         .args([
             "-v",
             "quiet",
@@ -110,14 +135,7 @@ async fn probe_streams(
         .map(|s| (s * 1000.0).round() as u64)
         .unwrap_or(0);
 
-    let container = parsed
-        .format
-        .format_name
-        .unwrap_or_default()
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let container = pick_container_name(parsed.format.format_name.as_deref(), path);
 
     let streams = parsed
         .streams
@@ -127,11 +145,27 @@ async fn probe_streams(
                 .tags
                 .and_then(|t| t.get("language").cloned())
                 .filter(|l| l != "und" && !l.is_empty());
+            let attached_pic = s
+                .disposition
+                .and_then(|d| d.attached_pic)
+                .map(|v| v == 1)
+                .unwrap_or(false);
+            let codec_type = if s.codec_type.is_empty() {
+                "unknown".to_string()
+            } else {
+                s.codec_type
+            };
+            let codec_name = if s.codec_name.is_empty() {
+                "unknown".to_string()
+            } else {
+                s.codec_name
+            };
             StreamInfo {
                 index: s.index,
-                codec_type: s.codec_type,
-                codec_name: s.codec_name,
+                codec_type,
+                codec_name,
                 language,
+                attached_pic,
             }
         })
         .collect();
@@ -139,20 +173,42 @@ async fn probe_streams(
     Ok((streams, duration_ms, container))
 }
 
-/// Consulta 2: posiciones de keyframes (en ms) del stream de video.
-/// Usa `-show_packets` (más rápido que `-show_frames`) y filtra por flag "K".
+/// Elige el nombre de contenedor más representativo: si `format_name` es una
+/// lista (p.ej. "mov,mp4,m4a,3gp,3g2,mj2" o "matroska,webm") y coincide con la
+/// extensión real del archivo, devuelve esa variante; si no, la primera.
+fn pick_container_name(format_name: Option<&str>, path: &str) -> String {
+    let raw = match format_name {
+        Some(s) if !s.is_empty() => s,
+        _ => return String::new(),
+    };
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let formats: Vec<&str> = raw.split(',').collect();
+    if let Some(ref e) = ext {
+        if let Some(matched) = formats.iter().find(|f| f.eq_ignore_ascii_case(e)) {
+            return (*matched).to_string();
+        }
+    }
+    formats.first().copied().unwrap_or("").to_string()
+}
+
+/// Consulta 2: posiciones de keyframes (en ms) del stream de video principal (`v:0`).
+/// Usa `-of compact=p=0` en lugar de JSON para reducir drásticamente el consumo
+/// de CPU y RAM en archivos largos, con fallback a `dts_time` si falta `pts_time`.
 async fn keyframes(path: &str, ffprobe_exe: &str) -> AppResult<Vec<u64>> {
-    let out = Command::new(ffprobe_exe)
+    let out = ffprobe_cmd(ffprobe_exe)
         .args([
             "-v",
             "quiet",
             "-select_streams",
-            "v",
+            "v:0",
             "-show_packets",
             "-show_entries",
-            "packet=pts_time,flags",
+            "packet=pts_time,dts_time,flags",
             "-of",
-            "json",
+            "compact=p=0",
         ])
         .arg(path)
         .output()
@@ -165,24 +221,39 @@ async fn keyframes(path: &str, ffprobe_exe: &str) -> AppResult<Vec<u64>> {
         )));
     }
 
-    let parsed: FfprobePackets = serde_json::from_slice(&out.stdout)
-        .map_err(|e| AppError::Other(format!("parseo keyframes: {e}")))?;
-
+    let text = String::from_utf8_lossy(&out.stdout);
     let mut kfs = Vec::new();
-    for p in parsed.packets {
-        let is_key = p
-            .flags
-            .as_deref()
-            .map(|f| f.contains('K'))
-            .unwrap_or(false);
+    for line in text.lines() {
+        let mut pts: Option<&str> = None;
+        let mut dts: Option<&str> = None;
+        let mut is_key = false;
+
+        for field in line.split('|') {
+            if let Some(v) = field.strip_prefix("flags=") {
+                is_key = v.contains('K');
+            } else if let Some(v) = field.strip_prefix("pts_time=") {
+                if !v.is_empty() && v != "N/A" {
+                    pts = Some(v);
+                }
+            } else if let Some(v) = field.strip_prefix("dts_time=") {
+                if !v.is_empty() && v != "N/A" {
+                    dts = Some(v);
+                }
+            }
+        }
+
         if is_key {
-            if let Some(t) = p.pts_time {
+            if let Some(t) = pts.or(dts) {
                 if let Ok(secs) = t.parse::<f64>() {
-                    kfs.push((secs * 1000.0).round() as u64);
+                    if secs.is_finite() && secs >= 0.0 {
+                        kfs.push((secs * 1000.0).round() as u64);
+                    }
                 }
             }
         }
     }
+    kfs.sort_unstable();
+    kfs.dedup();
     Ok(kfs)
 }
 
@@ -250,6 +321,10 @@ mod tests {
         assert!(info.duration_ms >= 2900 && info.duration_ms <= 3100,
             "duration_ms inesperado: {}", info.duration_ms);
 
+        // El tamaño del archivo debe ser > 0 y el contenedor mp4 (no "mov").
+        assert!(info.size_bytes > 0, "size_bytes debería ser > 0");
+        assert_eq!(info.container, "mp4", "container inesperado: {}", info.container);
+
         // Debe haber al menos un stream de video con codec h264.
         assert!(info.streams.iter().any(|s| s.codec_type == "video" && s.codec_name == "h264"),
             "no se halló stream de video h264: {:?}", info.streams);
@@ -264,5 +339,22 @@ mod tests {
             "el primer keyframe debería ser 0: {:?}", info.keyframes_ms);
 
         let _ = std::fs::remove_file(&video);
+    }
+
+    #[test]
+    fn parsea_stream_sin_codec_name_como_attachment_o_data() {
+        let json = r#"{
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264" },
+                { "index": 1, "codec_type": "data" },
+                { "index": 2, "codec_type": "attachment", "tags": { "filename": "font.ttf" } }
+            ],
+            "format": { "duration": "12.5", "format_name": "matroska,webm" }
+        }"#;
+        let parsed: FfprobeOutput = serde_json::from_str(json).expect("debe parsear sin codec_name");
+        assert_eq!(parsed.streams.len(), 3);
+        assert_eq!(parsed.streams[1].codec_type, "data");
+        assert_eq!(parsed.streams[1].codec_name, "");
+        assert_eq!(parsed.streams[2].codec_type, "attachment");
     }
 }

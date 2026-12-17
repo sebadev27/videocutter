@@ -7,12 +7,14 @@
 //
 // (Implementación real en la Fase 3.)
 
-use crate::ffmpeg::compat::{Action, CompatReport};
+use std::collections::HashSet;
+
+use crate::ffmpeg::compat::CompatReport;
 use crate::models::{ExportProfile, Segment};
 
 /// Devuelve los argumentos CLI de ffmpeg para cortar `segment` según `profile`.
-/// Ejemplo del comando final (perfil Copy):
-///   ffmpeg -y -ss <start> -to <end> -i input -c copy -avoid_negative_ts make_zero output
+/// Mapea todas las pistas de video, audio y subtítulos (`-map 0:v? -map 0:a? -map 0:s?`)
+/// para no perder pistas secundarias en archivos multi-audio/sub.
 pub fn build_cut_args(
     input: &str,
     output: &str,
@@ -29,6 +31,15 @@ pub fn build_cut_args(
     args.push(secs_from_ms(segment.end_ms));
     args.push("-i".into());
     args.push(input.into());
+    // Preserva todas las pistas de video/audio/subtítulos sin fallar con streams de datos.
+    args.extend([
+        "-map".into(),
+        "0:v?".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-map".into(),
+        "0:s?".into(),
+    ]);
 
     // Codec: depende del perfil. Aquí se ve el `match` exhaustivo.
     match profile {
@@ -97,11 +108,26 @@ pub fn build_cut_remux_args(
         input.into(),
     ];
 
-    // Mapea solo los streams no-Drop.
-    for (idx, action) in &report.actions {
-        if !matches!(action, Action::Drop) {
+    // Mapea solo los streams no-Drop y aplica codecs usando el índice de SALIDA
+    // secuencial (0, 1, 2...), que es el que FFmpeg espera en `-c:<out_idx>`.
+    append_report_stream_args(&mut args, report);
+
+    args.push("-avoid_negative_ts".into());
+    args.push("make_zero".into());
+    args.push(output.into());
+    args
+}
+
+/// Añade `-map 0:<in_idx>` y `-c copy` o `-c:<out_idx> <codec>` según `report`.
+/// IMPORTANTE: cuando se descarta un stream (`Action::Drop`), los índices de
+/// entrada y salida divergen; por eso `-c:<out_idx>` usa un contador propio.
+fn append_report_stream_args(args: &mut Vec<String>, report: &CompatReport) {
+    let mut mapped: Vec<&'static str> = Vec::new();
+    for (in_idx, action) in &report.actions {
+        if let Some(codec) = action.codec_arg() {
             args.push("-map".into());
-            args.push(format!("0:{idx}"));
+            args.push(format!("0:{in_idx}"));
+            mapped.push(codec);
         }
     }
 
@@ -109,18 +135,11 @@ pub fn build_cut_remux_args(
         args.push("-c".into());
         args.push("copy".into());
     } else {
-        for (idx, action) in &report.actions {
-            if let Some(codec) = action.codec_arg() {
-                args.push(format!("-c:{idx}").into());
-                args.push(codec.into());
-            }
+        for (out_idx, codec) in mapped.into_iter().enumerate() {
+            args.push(format!("-c:{out_idx}"));
+            args.push(codec.into());
         }
     }
-
-    args.push("-avoid_negative_ts".into());
-    args.push("make_zero".into());
-    args.push(output.into());
-    args
 }
 
 /// Convierte milisegundos a "HH:MM:SS.mmm" que entiende ffmpeg.
@@ -135,12 +154,13 @@ fn secs_from_ms(ms: u64) -> String {
 
 /// Construye la ruta de salida automática para un segmento, preservando
 /// la extensión del input. Delega en `build_output_path_with_ext`.
+#[allow(dead_code)]
 pub fn build_output_path(input: &str, segment: &Segment, index: usize) -> String {
     let ext = std::path::Path::new(input)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("mp4")
-        .to_string();
+        .to_ascii_lowercase();
     build_output_path_with_ext(input, segment, index, &ext)
 }
 
@@ -156,24 +176,86 @@ pub fn build_output_path_with_ext(
     let path = std::path::Path::new(input);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let ext_clean = ext.trim_start_matches('.').to_ascii_lowercase();
 
     let suffix = match &segment.label {
-        Some(l) if !l.is_empty() => sanitize_label(l),
+        Some(l) if !l.trim().is_empty() => {
+            let s = sanitize_label(l.trim());
+            if s.is_empty() {
+                format!("seg{}", index + 1)
+            } else {
+                s
+            }
+        }
         _ => format!("seg{}", index + 1),
     };
-    let name = format!("{stem}_{suffix}.{ext}");
+    let name = format!("{stem}_{suffix}.{ext_clean}");
     parent.join(name).to_string_lossy().into_owned()
+}
+
+/// Normaliza una ruta para comparaciones de colisión (Windows es case-insensitive
+/// y puede mezclar `/` y `\`).
+fn normalize_path_key(p: &str) -> String {
+    p.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Igual que `build_output_path_with_ext`, pero evita colisiones dentro de un
+/// lote de segmentos (p.ej. dos segmentos con la misma etiqueta) y nunca
+/// devuelve la misma ruta que `input` (comparación case-insensitive y normalizada).
+pub fn build_unique_output_path_with_ext(
+    input: &str,
+    segment: &Segment,
+    index: usize,
+    ext: &str,
+    used_keys: &mut HashSet<String>,
+) -> String {
+    let base = build_output_path_with_ext(input, segment, index, ext);
+    let input_key = normalize_path_key(input);
+    let base_key = normalize_path_key(&base);
+
+    if base_key != input_key && used_keys.insert(base_key) {
+        return base;
+    }
+
+    let p = std::path::Path::new(&base);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+    let parent = p.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let ext_clean = ext.trim_start_matches('.').to_ascii_lowercase();
+
+    let mut n = 2usize;
+    loop {
+        let candidate = parent
+            .join(format!("{stem}_{n}.{ext_clean}"))
+            .to_string_lossy()
+            .into_owned();
+        let key = normalize_path_key(&candidate);
+        if key != input_key && used_keys.insert(key) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Construye la ruta de salida para un remux: mismo directorio y stem que el
 /// input, con la extensión del contenedor destino (`target_ext`, sin punto).
-/// Ej: "C:/v/peli.mkv" + "mp4" → "C:/v/peli.mp4".
+/// Si coincidiera con `input` (ignorando mayúsculas y separadores), añade `_remux`.
 pub fn build_remux_output_path(input: &str, target_ext: &str) -> String {
     let path = std::path::Path::new(input);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    let name = format!("{stem}.{target_ext}");
-    parent.join(name).to_string_lossy().into_owned()
+    let ext_clean = target_ext.trim_start_matches('.').to_ascii_lowercase();
+    let candidate = parent
+        .join(format!("{stem}.{ext_clean}"))
+        .to_string_lossy()
+        .into_owned();
+    if normalize_path_key(&candidate) == normalize_path_key(input) {
+        parent
+            .join(format!("{stem}_remux.{ext_clean}"))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        candidate
+    }
 }
 
 /// Sanea un label para usarlo en un nombre de archivo: deja solo
@@ -193,35 +275,11 @@ fn sanitize_label(label: &str) -> String {
 
 /// Construye los argumentos de ffmpeg para reenvolver (remux) `input` a
 /// `output` según un `CompatReport`. Mapea solo los streams no-Drop y aplica
-/// el codec por stream individual con `-c:<index>` (más verboso pero 100%
-/// correcto sin necesidad de agrupar por tipo). Si todo es `Copy` (remux
-/// puro), usa `-c copy` global (ultrarrápido).
+/// el codec por índice de salida secuencial `-c:<out_idx>`. Si todo es `Copy`
+/// (remux puro), usa `-c copy` global (ultrarrápido).
 pub fn build_remux_args(input: &str, output: &str, report: &CompatReport) -> Vec<String> {
     let mut args = vec!["-y".into(), "-i".into(), input.into()];
-
-    // `-map 0:<index>` por cada stream no-Drop (preserva el orden del original).
-    for (idx, action) in &report.actions {
-        if !matches!(action, Action::Drop) {
-            args.push("-map".into());
-            args.push(format!("0:{idx}"));
-        }
-    }
-
-    if report.all_copy {
-        // Remux puro: copiar todos los streams mapeados.
-        args.push("-c".into());
-        args.push("copy".into());
-    } else {
-        // Caso mixto: codec por stream individual. `-c:<index> <codec>`.
-        // Permite copiar el video y transcodificar solo audio/subs.
-        for (idx, action) in &report.actions {
-            if let Some(codec) = action.codec_arg() {
-                args.push(format!("-c:{idx}").into());
-                args.push(codec.into());
-            }
-        }
-    }
-
+    append_report_stream_args(&mut args, report);
     args.push(output.into());
     args
 }
@@ -346,5 +404,77 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-c:0" && w[1] == "copy"));
         assert!(args.windows(2).any(|w| w[0] == "-c:1" && w[1] == "aac"));
         assert!(args.windows(2).any(|w| w[0] == "-c:2" && w[1] == "mov_text"));
+    }
+
+    #[test]
+    fn build_remux_args_stream_dropeado_en_medio_reindexa_c_salida() {
+        use crate::ffmpeg::compat::Action;
+        // Stream 0 Copy -> salida 0
+        // Stream 1 Drop -> omitido
+        // Stream 2 Transcode(aac) -> salida 1 (NO -c:2!)
+        // Stream 3 Copy -> salida 2 (NO -c:3!)
+        let report = CompatReport {
+            actions: vec![
+                (0, Action::Copy),
+                (1, Action::Drop),
+                (2, Action::Transcode("aac")),
+                (3, Action::Copy),
+            ],
+            needs_video_reencode: false,
+            all_copy: false,
+        };
+        let args = build_remux_args("in.mkv", "out.mp4", &report);
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:0"));
+        assert!(!args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:1"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:2"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:3"));
+
+        assert!(args.windows(2).any(|w| w[0] == "-c:0" && w[1] == "copy"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:1" && w[1] == "aac"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:2" && w[1] == "copy"));
+        assert!(!args.iter().any(|a| a == "-c:3"));
+    }
+
+    #[test]
+    fn build_cut_remux_args_incluye_tiempos_y_reindexa() {
+        use crate::ffmpeg::compat::Action;
+        let report = CompatReport {
+            actions: vec![
+                (0, Action::Drop),
+                (1, Action::Copy),
+                (2, Action::Transcode("aac")),
+            ],
+            needs_video_reencode: false,
+            all_copy: false,
+        };
+        let args = build_cut_remux_args("in.mkv", "out.mp4", &seg(2_000, 8_500), &report);
+        assert!(args.windows(2).any(|w| w[0] == "-ss" && w[1] == "00:00:02.000"));
+        assert!(args.windows(2).any(|w| w[0] == "-to" && w[1] == "00:00:08.500"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:1"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:2"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:0" && w[1] == "copy"));
+        assert!(args.windows(2).any(|w| w[0] == "-c:1" && w[1] == "aac"));
+        assert!(args.windows(2).any(|w| w[0] == "-avoid_negative_ts" && w[1] == "make_zero"));
+    }
+
+    #[test]
+    fn build_unique_output_path_desduplica_etiquetas_iguales() {
+        let mut used = HashSet::new();
+        let mut s1 = seg(0, 1_000);
+        s1.label = Some("clip".into());
+        let mut s2 = seg(1_000, 2_000);
+        s2.label = Some("clip".into());
+
+        let o1 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s1, 0, "mp4", &mut used);
+        let o2 = build_unique_output_path_with_ext("C:/v/peli.mp4", &s2, 1, "mp4", &mut used);
+        assert!(o1.ends_with("peli_clip.mp4"), "got: {o1}");
+        assert!(o2.ends_with("peli_clip_2.mp4"), "got: {o2}");
+        assert_ne!(o1.to_ascii_lowercase(), o2.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn build_remux_output_path_evita_sobrescribir_input_case_insensitive() {
+        let out = build_remux_output_path("C:/v/VIDEO.MP4", "mp4");
+        assert!(out.ends_with("VIDEO_remux.mp4"), "got: {out}");
     }
 }
