@@ -25,6 +25,7 @@ pub enum Job {
         job_id: u64,
         input: String,
         output: String,
+        duration_ms: u64,
         report: CompatReport,
     },
 }

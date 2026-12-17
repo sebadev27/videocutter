@@ -73,8 +73,20 @@ struct FfprobeFormat {
 
 // --- API pública -------------------------------------------------------------
 
+/// Precalienta `ffprobe.exe` en segundo plano al iniciar la app (`-version`)
+/// para que el SO / Windows Defender ya lo tengan en caché antes del primer video.
+pub async fn warmup(ffprobe_exe: &str) {
+    let _ = ffprobe_cmd(ffprobe_exe)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
 /// Analiza `path` con ffprobe y devuelve un `VideoInfo` completo (incluye keyframes).
 /// `ffprobe_exe` es la ruta al binario empaquetado (resuelta por el llamador).
+#[cfg(test)]
 pub async fn analyze(path: &str, ffprobe_exe: &str) -> AppResult<VideoInfo> {
     let mut info = analyze_metadata(path, ffprobe_exe).await?;
     info.keyframes_ms = keyframes(path, ffprobe_exe).await.unwrap_or_default();
@@ -137,7 +149,7 @@ async fn probe_streams(
 
     let container = pick_container_name(parsed.format.format_name.as_deref(), path);
 
-    let streams = parsed
+    let streams: Vec<StreamInfo> = parsed
         .streams
         .into_iter()
         .map(|s| {
@@ -170,6 +182,12 @@ async fn probe_streams(
         })
         .collect();
 
+    if streams.is_empty() {
+        return Err(AppError::UnsupportedFormat(
+            "El archivo no contiene pistas multimedia reconocibles.".into(),
+        ));
+    }
+
     Ok((streams, duration_ms, container))
 }
 
@@ -195,24 +213,29 @@ fn pick_container_name(format_name: Option<&str>, path: &str) -> String {
 }
 
 /// Consulta 2: posiciones de keyframes (en ms) del stream de video principal (`v:0`).
-/// Usa `-of compact=p=0` en lugar de JSON para reducir drásticamente el consumo
-/// de CPU y RAM en archivos largos, con fallback a `dts_time` si falta `pts_time`.
-async fn keyframes(path: &str, ffprobe_exe: &str) -> AppResult<Vec<u64>> {
-    let out = ffprobe_cmd(ffprobe_exe)
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "v:0",
-            "-show_packets",
-            "-show_entries",
-            "packet=pts_time,dts_time,flags",
-            "-of",
-            "compact=p=0",
-        ])
-        .arg(path)
-        .output()
-        .await?;
+/// Usa `-of compact=p=0` en lugar de JSON para reducir consumo de CPU/RAM, con
+/// fallback a `dts_time` si falta `pts_time` y `kill_on_drop(true)` para poder
+/// abortar el escaneo de inmediato si el usuario abre otro video.
+pub async fn keyframes(path: &str, ffprobe_exe: &str) -> AppResult<Vec<u64>> {
+    let mut cmd = ffprobe_cmd(ffprobe_exe);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-select_streams",
+        "v:0",
+        "-show_packets",
+        "-show_entries",
+        "packet=pts_time,dts_time,flags",
+        "-of",
+        "compact=p=0",
+    ])
+    .arg(path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let child = cmd.spawn()?;
+    let out = child.wait_with_output().await?;
 
     if !out.status.success() {
         return Err(AppError::Ffmpeg(format!(

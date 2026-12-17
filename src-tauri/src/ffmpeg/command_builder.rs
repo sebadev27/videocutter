@@ -21,25 +21,23 @@ pub fn build_cut_args(
     segment: &Segment,
     profile: &ExportProfile,
 ) -> Vec<String> {
-    let mut args = Vec::new();
-    // `-y` sobrescribe el archivo de salida si existe.
-    args.push("-y".into());
-    // `-ss` antes de `-i` busca rápido por keyframe (stream copy friendly).
-    args.push("-ss".into());
-    args.push(secs_from_ms(segment.start_ms));
-    args.push("-to".into());
-    args.push(secs_from_ms(segment.end_ms));
-    args.push("-i".into());
-    args.push(input.into());
-    // Preserva todas las pistas de video/audio/subtítulos sin fallar con streams de datos.
-    args.extend([
+    // `-y` sobrescribe el archivo de salida si existe; `-ss` antes de `-i`
+    // busca rápido por keyframe; `-map 0:v?/a?/s?` preserva todas las pistas.
+    let mut args = vec![
+        "-y".into(),
+        "-ss".into(),
+        secs_from_ms(segment.start_ms),
+        "-to".into(),
+        secs_from_ms(segment.end_ms),
+        "-i".into(),
+        input.into(),
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
         "0:a?".into(),
         "-map".into(),
         "0:s?".into(),
-    ]);
+    ];
 
     // Codec: depende del perfil. Aquí se ve el `match` exhaustivo.
     match profile {
@@ -83,6 +81,7 @@ pub fn build_cut_args(
 
     args.push("-avoid_negative_ts".into());
     args.push("make_zero".into());
+    append_container_flags(&mut args, output);
     args.push(output.into());
     args
 }
@@ -114,8 +113,23 @@ pub fn build_cut_remux_args(
 
     args.push("-avoid_negative_ts".into());
     args.push("make_zero".into());
+    append_container_flags(&mut args, output);
     args.push(output.into());
     args
+}
+
+/// Añade flags específicos del contenedor de salida.
+/// Para MP4/M4V/MOV añade `-movflags +faststart` para mover el átomo `moov`
+/// al inicio (mejor reproducción inmediata y streaming).
+fn append_container_flags(args: &mut Vec<String>, output: &str) {
+    let ext = std::path::Path::new(output)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov")) {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
 }
 
 /// Añade `-map 0:<in_idx>` y `-c copy` o `-c:<out_idx> <codec>` según `report`.
@@ -280,6 +294,7 @@ fn sanitize_label(label: &str) -> String {
 pub fn build_remux_args(input: &str, output: &str, report: &CompatReport) -> Vec<String> {
     let mut args = vec!["-y".into(), "-i".into(), input.into()];
     append_report_stream_args(&mut args, report);
+    append_container_flags(&mut args, output);
     args.push(output.into());
     args
 }
@@ -346,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn build_output_path_sin_label_usa_segN() {
+    fn build_output_path_sin_label_usa_seg_n() {
         let out = build_output_path("C:/videos/peli.mp4", &seg(0, 1_000), 0);
         assert!(out.ends_with("peli_seg1.mp4"), "got: {out}");
     }
@@ -476,5 +491,14 @@ mod tests {
     fn build_remux_output_path_evita_sobrescribir_input_case_insensitive() {
         let out = build_remux_output_path("C:/v/VIDEO.MP4", "mp4");
         assert!(out.ends_with("VIDEO_remux.mp4"), "got: {out}");
+    }
+
+    #[test]
+    fn faststart_se_agrega_solo_para_mp4_y_mov() {
+        let mp4_args = build_cut_args("in.mkv", "out.mp4", &seg(0, 1_000), &ExportProfile::Copy);
+        assert!(mp4_args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+
+        let mkv_args = build_cut_args("in.mkv", "out.mkv", &seg(0, 1_000), &ExportProfile::Copy);
+        assert!(!mkv_args.iter().any(|a| a == "-movflags"));
     }
 }

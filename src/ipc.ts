@@ -9,6 +9,11 @@ export async function analyzeVideo(path: string): Promise<VideoInfo> {
   return await invoke<VideoInfo>("analyze_video", { path });
 }
 
+/** Escanea keyframes en segundo plano sin bloquear la apertura del video. */
+export async function loadKeyframes(path: string): Promise<number[]> {
+  return await invoke<number[]>("load_keyframes", { path });
+}
+
 /** Devuelve el archivo pasado al arrancar la app (drag sobre .exe / "Abrir con"), si hubo uno. */
 export async function takeInitialFile(): Promise<string | null> {
   return await invoke<string | null>("take_initial_file");

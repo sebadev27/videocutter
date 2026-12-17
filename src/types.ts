@@ -31,6 +31,14 @@ export interface QueuedJob {
   output: string;
 }
 
+/** Payload del evento "cut-progress" emitido en tiempo real durante ffmpeg. */
+export interface CutProgressEvent {
+  job_id: number;
+  percent: number;
+  time_ms: number;
+  speed: number;
+}
+
 /** Payload del evento "cut-done" (con ID único y tamaño real del archivo generado). */
 export interface CutDoneEvent {
   job_id: number;
@@ -55,6 +63,10 @@ export interface SegmentRow {
   output?: string;
   status: CutStatus;
   error?: string;
+  /** Porcentaje de progreso en vivo [0..100] mientras status === "running". */
+  progressPct?: number;
+  /** Velocidad reportada por ffmpeg (ej. 4.2x). */
+  speed?: number;
   /** Tamaño estimado (bytes) para corte sin recodificar. */
   estimatedBytes?: number;
   /** Tamaño real (bytes) tras el corte (del evento cut-done). */

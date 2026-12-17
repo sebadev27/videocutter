@@ -5,8 +5,24 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { analyzeVideo, cutSegments, remuxPreview, remuxRun, takeInitialFile } from "./ipc";
-import type { CutDoneEvent, CutErrorEvent, RemuxPreview, SegmentRow, VideoInfo } from "./types";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { analyzeVideo, cutSegments, loadKeyframes, remuxPreview, remuxRun, takeInitialFile } from "./ipc";
+import type {
+  CutDoneEvent,
+  CutErrorEvent,
+  CutProgressEvent,
+  RemuxPreview,
+  SegmentRow,
+  VideoInfo,
+} from "./types";
+import {
+  MAX_DIVIDE_PARTS,
+  type DivideMode,
+  computePartCount,
+  estimateSegmentBytes,
+  formatBytes,
+  splitDurationIntoSegments,
+} from "./divide";
 import { formatTime, parseTime } from "./time";
 
 const VIDEO_EXTS = new Set([
@@ -14,14 +30,17 @@ const VIDEO_EXTS = new Set([
 ]);
 
 // Estado de la app.
-const MAX_DIVIDE_PARTS = 200;
 let video: VideoInfo | null = null;
 const rows: SegmentRow[] = [];
 
 // Acción pendiente de confirmar tras el modal de preview.
 let pendingAction: (() => Promise<void>) | null = null;
-// ID del trabajo activo de "Remux archivo entero" (para casar cut-done/cut-error).
+// ID del trabajo activo de "Remux archivo entero" y ruta resultante para "Abrir carpeta".
 let convertJobId: number | null = null;
+let lastConvertOutput: string | null = null;
+// Contador de generación de video cargado para descartar keyframes de cargas previas.
+let loadGeneration = 0;
+let dragOverlayVisible = false;
 // Buffer para eventos que llegan antes de que resuelva el invoke (cortes muy rápidos).
 type EarlyJobEvent =
   | { kind: "done"; payload: CutDoneEvent }
@@ -33,10 +52,14 @@ const openBtn = document.getElementById("open-btn") as HTMLButtonElement | null;
 const addForm = document.getElementById("add-segment");
 const cutBtn = document.getElementById("cut-btn") as HTMLButtonElement | null;
 const convertBtn = document.getElementById("convert-btn") as HTMLButtonElement | null;
+const convertRevealBtn = document.getElementById("convert-reveal-btn") as HTMLButtonElement | null;
 const containerSelect = document.getElementById("container-select") as HTMLSelectElement | null;
 const previewModal = document.getElementById("preview-modal");
 const dropEmpty = document.getElementById("drop-empty");
 openBtn?.addEventListener("click", () => void onOpen());
+convertRevealBtn?.addEventListener("click", () => {
+  if (lastConvertOutput) void revealOutput(lastConvertOutput);
+});
 dropEmpty?.addEventListener("click", () => void onOpen());
 dropEmpty?.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" || ev.key === " ") {
@@ -82,12 +105,16 @@ window.addEventListener("drop", (ev) => ev.preventDefault());
 void getCurrentWebview().onDragDropEvent((event) => {
   const payload = event.payload;
   if (payload.type === "enter" || payload.type === "over") {
-    setText(
-      "drop-overlay-text",
-      isBusy() ? "Espera a que terminen los trabajos en curso…" : "Suelta el video para abrirlo"
-    );
-    setHidden("drop-overlay", false);
+    if (!dragOverlayVisible) {
+      dragOverlayVisible = true;
+      setText(
+        "drop-overlay-text",
+        isBusy() ? "Espera a que terminen los trabajos en curso…" : "Suelta el video para abrirlo"
+      );
+      setHidden("drop-overlay", false);
+    }
   } else if (payload.type === "drop") {
+    dragOverlayVisible = false;
     setHidden("drop-overlay", true);
     if (isBusy()) {
       showError("Espera a que terminen los trabajos en curso antes de abrir otro video.");
@@ -98,7 +125,10 @@ void getCurrentWebview().onDragDropEvent((event) => {
       void loadVideoPath(chosen);
     }
   } else {
-    setHidden("drop-overlay", true);
+    if (dragOverlayVisible) {
+      dragOverlayVisible = false;
+      setHidden("drop-overlay", true);
+    }
   }
 });
 
@@ -122,6 +152,9 @@ function pickDroppedVideo(paths: string[]): string | null {
 }
 
 // Listeners de eventos del worker de Rust (se registran una vez al cargar).
+void listen<CutProgressEvent>("cut-progress", (ev) => {
+  applyCutProgress(ev.payload);
+});
 void listen<CutDoneEvent>("cut-done", (ev) => {
   if (!applyCutDone(ev.payload)) {
     earlyEvents.set(ev.payload.job_id, { kind: "done", payload: ev.payload });
@@ -133,10 +166,38 @@ void listen<CutErrorEvent>("cut-error", (ev) => {
   }
 });
 
+function applyCutProgress(payload: CutProgressEvent): void {
+  const { job_id, percent, speed } = payload;
+  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  const speedText = speed > 0 ? ` · ${speed.toFixed(1)}x` : "";
+
+  if (convertJobId !== null && job_id === convertJobId) {
+    setConvertStatus(`Convirtiendo… ${pct}%${speedText}`, false);
+    setConvertProgress(pct);
+    return;
+  }
+
+  const row = rows.find((r) => r.jobId === job_id);
+  if (row && row.status === "running") {
+    row.progressPct = pct;
+    row.speed = speed;
+    const li = document.querySelector(`li[data-job-id="${job_id}"]`);
+    if (li) {
+      const statusEl = li.querySelector(".status");
+      if (statusEl) statusEl.textContent = statusText(row);
+      const fill = li.querySelector(".progress-fill") as HTMLElement | null;
+      if (fill) fill.style.width = `${pct}%`;
+    }
+  }
+}
+
 function applyCutDone(payload: CutDoneEvent): boolean {
   const { job_id, output, size_bytes } = payload;
   if (convertJobId !== null && job_id === convertJobId) {
     setConvertStatus(`✓ ${shortName(output)} (${formatBytes(size_bytes)})`, false);
+    setConvertProgress(null);
+    lastConvertOutput = output;
+    setHidden("convert-reveal-btn", false);
     convertJobId = null;
     renderSegments();
     syncBusyControls();
@@ -146,6 +207,7 @@ function applyCutDone(payload: CutDoneEvent): boolean {
   if (row) {
     row.status = "done";
     row.error = undefined;
+    row.progressPct = 100;
     row.actualBytes = size_bytes;
     renderSegments();
     syncBusyControls();
@@ -158,6 +220,9 @@ function applyCutError(payload: CutErrorEvent): boolean {
   const { job_id, error } = payload;
   if (convertJobId !== null && job_id === convertJobId) {
     setConvertStatus(`✗ ${error}`, true);
+    setConvertProgress(null);
+    lastConvertOutput = null;
+    setHidden("convert-reveal-btn", true);
     convertJobId = null;
     renderSegments();
     syncBusyControls();
@@ -167,6 +232,7 @@ function applyCutError(payload: CutErrorEvent): boolean {
   if (row) {
     row.status = "error";
     row.error = error;
+    row.progressPct = undefined;
     renderSegments();
     syncBusyControls();
     return true;
@@ -228,14 +294,20 @@ async function onOpen(): Promise<void> {
 
 async function loadVideoPath(path: string): Promise<void> {
   if (isBusy()) return;
+  const gen = ++loadGeneration;
   showLoading(true);
   hideError();
+  setHidden("nearest-kf", true);
   try {
-    video = await analyzeVideo(path);
+    const info = await analyzeVideo(path);
+    if (gen !== loadGeneration) return;
+    video = info;
     rows.length = 0;
     convertJobId = null;
+    lastConvertOutput = null;
     earlyEvents.clear();
-    renderInfo();
+    const hasVideoStream = video.streams.some((s) => s.codec_type === "video" && !s.attached_pic);
+    renderInfo(hasVideoStream);
     renderSegments();
     setHidden("drop-empty", true);
     setHidden("segment-form", false);
@@ -244,24 +316,55 @@ async function loadVideoPath(path: string): Promise<void> {
     // NO reseteamos el selector: recordamos la preferencia del usuario
     // (p.ej. MP4) para que el flujo MKV→MP4 sea directo al cargar.
     setConvertStatus("", false);
+    setConvertProgress(null);
+    setHidden("convert-reveal-btn", true);
     updateCutButtonLabel();
     updateDivideInput();
     updateDividePreview();
     syncBusyControls();
+
+    // Escanea keyframes en segundo plano sin bloquear la UI.
+    if (hasVideoStream) {
+      void fetchKeyframesInBackground(path, gen);
+    }
   } catch (e) {
-    showError(String(e));
-    resetAfterError();
+    if (gen === loadGeneration) {
+      showError(String(e));
+      resetAfterError();
+    }
   } finally {
-    showLoading(false);
+    if (gen === loadGeneration) {
+      showLoading(false);
+    }
   }
 }
 
-function renderInfo(): void {
+async function fetchKeyframesInBackground(path: string, gen: number): Promise<void> {
+  try {
+    const kfs = await loadKeyframes(path);
+    if (gen !== loadGeneration || !video) return;
+    video.keyframes_ms = kfs;
+    setText("keyframes", String(kfs.length));
+    const last = rows[rows.length - 1];
+    if (last) {
+      showNearestKeyframe(last.segment.start_ms, last.segment.end_ms);
+    }
+  } catch {
+    if (gen === loadGeneration) {
+      setText("keyframes", "—");
+    }
+  }
+}
+
+function renderInfo(loadingKeyframes = false): void {
   if (!video) return;
   setText("filename", video.path.split(/[\\/]/).pop() || video.path);
   setText("duration", formatTime(video.duration_ms));
   setText("container", video.container || "—");
-  setText("keyframes", String(video.keyframes_ms.length));
+  setText(
+    "keyframes",
+    loadingKeyframes ? "calculando…" : String(video.keyframes_ms.length)
+  );
   setText("size", formatBytes(video.size_bytes));
   setHidden("info", false);
 
@@ -315,30 +418,12 @@ function onAddSegment(ev: SubmitEvent): void {
   (document.getElementById("start") as HTMLInputElement).focus();
 }
 
-/** Estima el tamaño de salida para `-c copy`: bitrate se preserva, luego
- *  tamaño ≈ (duración_segmento / duración_total) × tamaño_input. */
 function estimateBytes(startMs: number, endMs: number): number | undefined {
-  if (!video || video.duration_ms === 0) return undefined;
-  const segDur = endMs - startMs;
-  return Math.round((segDur / video.duration_ms) * video.size_bytes);
-}
-
-/** Formatea bytes a "1.2 MB" / "850 KB" / "1.4 GB". */
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let v = bytes;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return i === 0 ? `${v} B` : `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+  if (!video) return undefined;
+  return estimateSegmentBytes(startMs, endMs, video.duration_ms, video.size_bytes);
 }
 
 // === Dividir en partes iguales ===
-
-type DivideMode = "count" | "size";
 
 function divideMode(): DivideMode {
   const checked = document.querySelector('input[name="divide-mode"]:checked') as HTMLInputElement | null;
@@ -395,14 +480,7 @@ function updateDividePreview(): void {
 function computeDivideN(): number {
   if (!video) return 1;
   const val = Number(divideInput?.value ?? "2");
-  if (!Number.isFinite(val) || val <= 0) return 1;
-  if (divideMode() === "count") {
-    return Math.max(1, Math.floor(val));
-  }
-  // Modo tamaño: N = ceil(tamaño_total / tamaño_objetivo_bytes).
-  const targetBytes = val * 1024 * 1024;
-  if (targetBytes <= 0) return 1;
-  return Math.max(1, Math.ceil(video.size_bytes / targetBytes));
+  return computePartCount(divideMode(), val, video.size_bytes);
 }
 
 /** Al pulsar "Dividir": reemplaza los segmentos actuales por N partes iguales. */
@@ -427,16 +505,11 @@ function onDivide(): void {
 /** Genera N segmentos iguales y los añade a `rows` con etiquetas "parte 1..N". */
 function splitIntoN(n: number): void {
   if (!video) return;
-  const total = video.duration_ms;
-  const part = total / n;
-  for (let i = 0; i < n; i++) {
-    const startMs = Math.round(part * i);
-    const endMs = i === n - 1 ? total : Math.round(part * (i + 1));
-    if (endMs <= startMs) continue;
+  for (const segment of splitDurationIntoSegments(video.duration_ms, n)) {
     rows.push({
-      segment: { start_ms: startMs, end_ms: endMs, label: `parte ${i + 1}` },
+      segment,
       status: "pending",
-      estimatedBytes: estimateBytes(startMs, endMs),
+      estimatedBytes: estimateBytes(segment.start_ms, segment.end_ms),
     });
   }
 }
@@ -506,6 +579,8 @@ async function doCut(container: string | null): Promise<void> {
     r.status = "running";
     r.error = undefined;
     r.jobId = undefined;
+    r.progressPct = 0;
+    r.speed = undefined;
     r.actualBytes = undefined;
   }
   if (cutBtn) {
@@ -565,7 +640,10 @@ async function onConvert(): Promise<void> {
 async function doConvert(container: string): Promise<void> {
   if (!video || isBusy()) return;
   if (convertBtn) convertBtn.disabled = true;
-  setConvertStatus("Convirtiendo…", false);
+  lastConvertOutput = null;
+  setHidden("convert-reveal-btn", true);
+  setConvertProgress(0);
+  setConvertStatus("Convirtiendo… 0%", false);
   try {
     const queued = await remuxRun(video.path, container);
     convertJobId = queued.job_id;
@@ -574,6 +652,7 @@ async function doConvert(container: string): Promise<void> {
     flushEarlyEvent(queued.job_id);
   } catch (e) {
     setConvertStatus(`✗ ${String(e)}`, true);
+    setConvertProgress(null);
     convertJobId = null;
     renderSegments();
     syncBusyControls();
@@ -654,6 +733,9 @@ function renderSegments(): void {
     const seg = row.segment;
     const li = document.createElement("li");
     li.className = "seg-item";
+    if (row.jobId !== undefined) {
+      li.dataset.jobId = String(row.jobId);
+    }
 
     const times = document.createElement("span");
     times.className = "times";
@@ -674,6 +756,30 @@ function renderSegments(): void {
       status.title = row.error;
     }
 
+    li.append(times, dur, lbl);
+
+    if (row.status === "running") {
+      const bar = document.createElement("div");
+      bar.className = "progress-bar";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${row.progressPct ?? 0}%`;
+      bar.appendChild(fill);
+      li.append(bar);
+    }
+
+    li.append(status);
+
+    if (row.status === "done" && row.output) {
+      const outPath = row.output;
+      const reveal = document.createElement("button");
+      reveal.className = "secondary small";
+      reveal.type = "button";
+      reveal.textContent = "Abrir carpeta";
+      reveal.addEventListener("click", () => void revealOutput(outPath));
+      li.append(reveal);
+    }
+
     const del = document.createElement("button");
     del.className = "del secondary";
     del.type = "button";
@@ -685,7 +791,7 @@ function renderSegments(): void {
       renderSegments();
     });
 
-    li.append(times, dur, lbl, status, del);
+    li.append(del);
     list.appendChild(li);
   });
 }
@@ -695,14 +801,38 @@ function statusText(row: SegmentRow): string {
   switch (row.status) {
     case "pending":
       return row.estimatedBytes ? `~ ${formatBytes(row.estimatedBytes)}` : "…";
-    case "running":
-      return "cortando";
+    case "running": {
+      const pct = row.progressPct !== undefined ? ` ${row.progressPct}%` : "";
+      const spd = row.speed && row.speed > 0 ? ` · ${row.speed.toFixed(1)}x` : "";
+      return `cortando${pct}${spd}`;
+    }
     case "done": {
       const out = row.output ? shortName(row.output) : "✓";
       return `✓ ${out} ${sizeStr(row.actualBytes)}`.trim();
     }
     case "error":
       return row.error ? `✗ ${row.error.slice(0, 30)}` : "✗ error";
+  }
+}
+
+async function revealOutput(path: string): Promise<void> {
+  try {
+    await revealItemInDir(path);
+  } catch (e) {
+    showError(`No se pudo abrir la carpeta: ${String(e)}`);
+  }
+}
+
+function setConvertProgress(percent: number | null): void {
+  const bar = document.getElementById("convert-progress");
+  const fill = document.getElementById("convert-progress-fill") as HTMLElement | null;
+  if (!bar || !fill) return;
+  if (percent === null) {
+    bar.classList.add("hidden");
+    fill.style.width = "0%";
+  } else {
+    bar.classList.remove("hidden");
+    fill.style.width = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
   }
 }
 

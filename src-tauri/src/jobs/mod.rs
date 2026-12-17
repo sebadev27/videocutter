@@ -1,3 +1,2 @@
-// === jobs/mod.rs: cola y gestión de segmentos ===
+// === jobs/mod.rs: definición de trabajos de la cola ===
 pub mod queue;
-pub mod segment;

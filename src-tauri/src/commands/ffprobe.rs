@@ -5,17 +5,38 @@
 // `State`) en cualquier comando: basta con añadir el parámetro. Lo usamos para
 // resolver la ruta del binario ffprobe empaquetado dentro del bundle.
 
+use crate::commands::jobs::AppState;
 use crate::error::AppResult;
 use crate::ffmpeg::probe;
 use crate::models::VideoInfo;
 use tauri::Manager;
 
-/// Analiza `path` con ffprobe y devuelve la información del video.
-/// Invocable desde el frontend: `await invoke('analyze_video', { path })`.
+/// Analiza los metadatos de `path` con ffprobe de forma instantánea (solo cabecera,
+/// sin escanear paquetes/keyframes). Los keyframes se cargan en paralelo vía
+/// `load_keyframes` para que la UI quede lista de inmediato.
 #[tauri::command]
 pub async fn analyze_video(app: tauri::AppHandle, path: String) -> AppResult<VideoInfo> {
     let ffprobe = resolve_ffprobe(&app);
-    probe::analyze(&path, &ffprobe).await
+    probe::analyze_metadata(&path, &ffprobe).await
+}
+
+/// Escanea los keyframes del stream de video principal en segundo plano.
+/// Si había un escaneo previo en curso (p.ej. el usuario cargó otro video),
+/// se cancela y mata su `ffprobe` automáticamente antes de lanzar el nuevo.
+#[tauri::command]
+pub async fn load_keyframes(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> AppResult<Vec<u64>> {
+    let ffprobe = resolve_ffprobe(&app);
+    let handle = tokio::spawn(async move { probe::keyframes(&path, &ffprobe).await });
+    state.replace_keyframes_task(handle.abort_handle());
+    match handle.await {
+        Ok(res) => res,
+        // Cancelado porque el usuario abrió otro video: devolvemos lista vacía sin error.
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// Resuelve la ruta a `ffprobe.exe`:

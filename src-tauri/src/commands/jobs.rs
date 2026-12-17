@@ -8,10 +8,12 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use crate::error::{AppError, AppResult};
 use crate::ffmpeg::{command_builder, compat, runner};
@@ -26,6 +28,9 @@ pub struct AppState {
     /// Ruta de archivo pasada como argumento al iniciar la app (p.ej. al
     /// arrastrar un video sobre `VideoCutter.exe` o usar "Abrir con").
     initial_file: Mutex<Option<String>>,
+    /// Handle del escaneo de keyframes activo (si hay uno) para cancelarlo al
+    /// cargar otro video y no desperdiciar disco/CPU.
+    keyframes_abort: Mutex<Option<AbortHandle>>,
 }
 
 impl AppState {
@@ -34,6 +39,16 @@ impl AppState {
             next_job_id: AtomicU64::new(0),
             worker_tx: Mutex::new(None),
             initial_file: Mutex::new(initial_file),
+            keyframes_abort: Mutex::new(None),
+        }
+    }
+
+    /// Reemplaza el handle del escaneo de keyframes activo, abortando el anterior.
+    pub(crate) fn replace_keyframes_task(&self, new_handle: AbortHandle) {
+        if let Ok(mut slot) = self.keyframes_abort.lock() {
+            if let Some(prev) = slot.replace(new_handle) {
+                prev.abort();
+            }
         }
     }
 
@@ -85,6 +100,15 @@ pub struct CutErrorEvent {
     pub job_id: u64,
     pub output: String,
     pub error: String,
+}
+
+/// Evento de progreso en vivo emitido durante el procesamiento de ffmpeg.
+#[derive(Serialize, Clone)]
+pub struct CutProgressEvent {
+    pub job_id: u64,
+    pub percent: f64,
+    pub time_ms: u64,
+    pub speed: f64,
 }
 
 /// Evento de éxito: ID + ruta de salida + tamaño real del archivo generado (bytes).
@@ -195,7 +219,7 @@ async fn worker_loop(
     ffmpeg: String,
 ) {
     while let Some(job) = rx.recv().await {
-        let (job_id, output, args) = match job {
+        let (job_id, output, total_ms, args) = match job {
             Job::Cut {
                 job_id,
                 input,
@@ -204,24 +228,50 @@ async fn worker_loop(
                 profile,
                 report,
             } => {
+                let dur = segment.duration_ms();
                 let a = match report {
                     Some(r) => command_builder::build_cut_remux_args(&input, &output, &segment, &r),
                     None => command_builder::build_cut_args(&input, &output, &segment, &profile),
                 };
-                (job_id, output, a)
+                (job_id, output, dur, a)
             }
             Job::Remux {
                 job_id,
                 input,
                 output,
+                duration_ms,
                 report,
             } => {
                 let a = command_builder::build_remux_args(&input, &output, &report);
-                (job_id, output, a)
+                (job_id, output, duration_ms, a)
             }
         };
 
-        match runner::run_ffmpeg(&ffmpeg, args).await {
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_pct: f64 = -1.0;
+
+        let res = runner::run_ffmpeg_with_progress(&ffmpeg, args, |p| {
+            let pct = p.percent(total_ms);
+            let now = Instant::now();
+            if now.duration_since(last_emit) >= Duration::from_millis(120)
+                || (pct - last_pct).abs() >= 1.0
+            {
+                last_emit = now;
+                last_pct = pct;
+                let _ = app.emit(
+                    "cut-progress",
+                    CutProgressEvent {
+                        job_id,
+                        percent: pct,
+                        time_ms: p.time_ms,
+                        speed: p.speed,
+                    },
+                );
+            }
+        })
+        .await;
+
+        match res {
             Ok(()) => {
                 let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
                 let _ = app.emit(

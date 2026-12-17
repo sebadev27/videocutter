@@ -1,15 +1,12 @@
-// === ffmpeg/progress.rs: parsea la salida de progreso de ffmpeg ===
+// === ffmpeg/progress.rs: parsea la salida de `-progress pipe:1` de ffmpeg ===
 //
-// CONCEPTO RUST: iteradores y `Option`.
-// ffmpeg escribe su progreso en stderr en líneas tipo:
-//   frame=1234 fps=60 ... out_time_ms=12345678 ... speed=2.5x
-// Parseamos buscando pares clave=valor. `Option` representa "valor presente o
-// ausente" sin recurrir a null; forzamos a tratar el caso `None` explícitamente.
-//
-// (Implementación real en la Fase 4 con eventos al frontend.)
+// NOTA IMPORTANTE DE FFMPEG:
+// En la salida de `-progress`, tanto `out_time_us` como `out_time_ms` están en
+// **microsegundos** (no milisegundos). Aquí dividimos por 1000 para devolver
+// milisegundos reales en `Progress::time_ms`.
 
 /// Estado de progreso de un trabajo de ffmpeg en un instante dado.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Progress {
     pub frame: u64,
     pub fps: f64,
@@ -17,30 +14,60 @@ pub struct Progress {
     pub speed: f64,
 }
 
-/// Parsea un bloque de stderr de ffmpeg y devuelve el progreso actual.
-/// Devuelve `None` si el bloque no contiene `out_time_ms` (aún no hay dato).
-pub fn parse_progress(stderr_chunk: &str) -> Option<Progress> {
+impl Progress {
+    /// Porcentaje completado acotado a [0.0, 100.0] dado `total_ms`.
+    pub fn percent(&self, total_ms: u64) -> f64 {
+        if total_ms == 0 {
+            return 0.0;
+        }
+        ((self.time_ms as f64 / total_ms as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+/// Parsea un bloque `key=value` de `-progress` de ffmpeg y devuelve el progreso.
+/// Devuelve `None` si el bloque aún no contiene un timestamp válido.
+pub fn parse_progress(block: &str) -> Option<Progress> {
     let mut p = Progress::default();
     let mut got_time = false;
 
-    // `lines()` devuelve un iterador perezoso sobre las líneas del string.
-    for line in stderr_chunk.lines() {
-        // `split_whitespace` itera palabras separadas por espacios.
+    for line in block.lines() {
         for tok in line.split_whitespace() {
-            let mut parts = tok.split('=');
-            let key = parts.next().unwrap_or("");
-            let val = parts.next().unwrap_or("");
+            let Some((key, val)) = tok.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() || val.eq_ignore_ascii_case("N/A") {
+                continue;
+            }
             match key {
-                "frame" => p.frame = val.parse().unwrap_or(0),
-                "fps" => p.fps = val.parse().unwrap_or(0.0),
-                "out_time_ms" => {
-                    p.time_ms = val.parse::<u64>().unwrap_or(0);
-                    got_time = true;
+                "frame" => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        p.frame = v;
+                    }
+                }
+                "fps" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            p.fps = v;
+                        }
+                    }
+                }
+                // En FFmpeg ambos campos vienen en microsegundos.
+                "out_time_us" | "out_time_ms" => {
+                    if let Ok(us) = val.parse::<i64>() {
+                        if us >= 0 {
+                            p.time_ms = (us / 1000) as u64;
+                            got_time = true;
+                        }
+                    }
                 }
                 "speed" => {
-                    // "2.5x" -> 2.5
                     let trimmed = val.trim_end_matches('x');
-                    p.speed = trimmed.parse().unwrap_or(0.0);
+                    if let Ok(v) = trimmed.parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            p.speed = v;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -48,4 +75,40 @@ pub fn parse_progress(stderr_chunk: &str) -> Option<Progress> {
     }
 
     if got_time { Some(p) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_progress_convierte_microsegundos_a_milisegundos() {
+        let block = "\
+frame=150
+fps=60.5
+out_time_us=2500000
+out_time_ms=2500000
+speed=4.2x
+progress=continue
+";
+        let p = parse_progress(block).expect("debe parsear");
+        assert_eq!(p.frame, 150);
+        assert!((p.fps - 60.5).abs() < 1e-6);
+        assert_eq!(p.time_ms, 2_500);
+        assert!((p.speed - 4.2).abs() < 1e-6);
+        assert!((p.percent(5_000) - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_progress_ignora_na_y_acota_porcentaje() {
+        let na_block = "frame=0\nout_time_ms=N/A\nspeed=N/A\nprogress=continue\n";
+        assert!(parse_progress(na_block).is_none());
+
+        let over = Progress {
+            time_ms: 12_000,
+            ..Default::default()
+        };
+        assert_eq!(over.percent(10_000), 100.0);
+        assert_eq!(over.percent(0), 0.0);
+    }
 }

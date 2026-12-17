@@ -32,9 +32,19 @@ pub fn run() {
         // `.manage()` registra estado compartido accesible desde los comandos
         // vía `tauri::State<T>`. Aquí inyectamos la cola de trabajos y el archivo inicial.
         .manage(AppState::with_initial_file(initial_file))
+        // Precalienta ffprobe.exe en segundo plano al abrir la ventana para evitar
+        // el retraso de arranque en frío de Windows/Defender en el primer video.
+        .setup(|app| {
+            let ffprobe = commands::ffprobe::resolve_ffprobe(app.handle());
+            tauri::async_runtime::spawn(async move {
+                ffmpeg::probe::warmup(&ffprobe).await;
+            });
+            Ok(())
+        })
         // `generate_handler!` registra todos los comandos invocables desde JS.
         .invoke_handler(tauri::generate_handler![
             commands::ffprobe::analyze_video,
+            commands::ffprobe::load_keyframes,
             commands::jobs::take_initial_file,
             commands::jobs::cut_segments,
             commands::convert::remux_preview,

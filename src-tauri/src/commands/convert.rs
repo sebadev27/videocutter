@@ -99,6 +99,7 @@ pub async fn remux_run(
             job_id,
             input: input.clone(),
             output: output.clone(),
+            duration_ms: info.duration_ms,
             report,
         },
     )?;

@@ -142,6 +142,23 @@ button.secondary:hover:not(:disabled) { background: #f3f4f6; }
 .seg-item .dur { color: #6b7280; font-size: 12px; }
 .seg-item .lbl { color: #4f46e5; font-size: 13px; flex: 1; }
 .seg-item .del { padding: 4px 10px; }
+button.small { padding: 4px 10px; font-size: 12px; }
+
+.progress-bar {
+  width: 110px;
+  height: 7px;
+  border-radius: 999px;
+  background: #e5e7eb;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: #4f46e5;
+  border-radius: 999px;
+  transition: width 0.12s linear;
+}
 
 .seg-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .seg-header h2 { margin: 0; }
@@ -151,7 +168,7 @@ button.secondary:hover:not(:disabled) { background: #f3f4f6; }
 .container-label select { text-transform: none; letter-spacing: 0; }
 #container-hint { font-size: 12px; }
 
-.remux-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.remux-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap; }
 
 /* Tarjeta Dividir */
 #divide-card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 20px; }
@@ -246,5 +263,7 @@ select:focus { border-color: #6366f1; }
   .status-running { background: #1e293b; color: #c7d2fe; }
   .status-done { background: #0f2a22; color: #6ee7b7; }
   .status-error { background: #2a1010; color: #fca5a5; }
+  .progress-bar { background: #34363b; }
+  .progress-fill { background: #818cf8; }
   input:focus { border-color: #818cf8; }
 }

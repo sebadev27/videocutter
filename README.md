@@ -1,22 +1,29 @@
 # VideoCutter
 
-Aplicación de escritorio para Windows que corta video de forma **ultrarrápida**
-con FFmpeg **sin recodificar** (`-c copy`, corte por keyframe). La recodificación
-(H.264 / H.265 / AV1) es opcional y solo cuando hace falta.
+Aplicación de escritorio para Windows que corta y reenvuelve video de forma
+**ultrarrápida** con FFmpeg **sin recodificar** (`-c copy`, corte por keyframe).
+
+## Funcionalidades
+
+- **Análisis rápido con `ffprobe`**: duración, contenedor, tamaño, pistas (video/audio/subtítulos) y detección de keyframes.
+- **Corte sin recodificar (`-c copy`)**: preserva todas las pistas de video, audio y subtítulos, con `-movflags +faststart` en salidas MP4/MOV y desduplicación automática de nombres.
+- **Dividir en partes**: divide un archivo en `N` partes iguales o por tamaño máximo en MB con estimación previa y tamaño real al terminar.
+- **Cambio de contenedor (`MKV ↔ MP4 ↔ TS`)**: preview de compatibilidad por pista (copiar / transcodificar / descartar, ignorando carátulas embebidas `attached_pic`), tanto al cortar como al convertir el archivo completo.
+- **Progreso en vivo**: porcentaje y velocidad en tiempo real vía `-progress pipe:1`, más botón **Abrir carpeta** para ver los archivos generados en el Explorador.
+- **Arrastrar y soltar**: arrastra videos directamente sobre la ventana abierta o sobre `VideoCutter.exe` ("Abrir con…").
 
 ## Stack
 
-- **Backend:** Rust + Tauri v2 (async con tokio).
-- **Frontend:** TypeScript + HTML/CSS (vanilla, vía Vite).
-- **Motor:** FFmpeg / ffprobe empaquetados.
-- **Reproductor (fase 6):** libmpv embebido vía `libmpv-rs`.
-- **Distribución:** portable `.zip` en español.
+- **Backend:** Rust + Tauri v2 (Tokio async + canal `mpsc` secuencial).
+- **Frontend:** TypeScript + HTML/CSS vanilla (Vite).
+- **Motor:** `ffmpeg.exe` / `ffprobe.exe` empaquetados en `src-tauri/resources/`.
+- **Reproductor (Fase 6, pendiente):** `libmpv` embebido.
 
 ## Requisitos
 
 - Rust (MSVC toolchain) — https://win.rustup.rs
 - Visual Studio Build Tools (workload "Desktop development with C++")
-- Node.js 20+
+- Node.js 22+ (tests con `node --test` nativo)
 - WebView2 Runtime (incluido en Windows 10/11)
 
 ## Puesta en marcha
@@ -26,27 +33,31 @@ con FFmpeg **sin recodificar** (`-c copy`, corte por keyframe). La recodificaci�
 npm install
 
 # 2. Descargar binarios (ffmpeg.exe + ffprobe.exe) en src-tauri/resources/
-pwsh -File scripts/fetch-binaries.ps1
+powershell -ExecutionPolicy Bypass -File scripts/fetch-binaries.ps1
 
 # 3. Arrancar en desarrollo
 npm run tauri dev
+
+# 4. Ejecutar tests y compilación
+npm test
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 5. Generar instalador de Windows (NSIS)
+npm run tauri build
 ```
 
 ## Estructura
 
 ```
 src-tauri/src/
-  commands/    handlers IPC expuestos al frontend (#[tauri::command])
-  ffmpeg/      wrapper: command_builder, runner (tokio), progress parser
-  jobs/        cola secuencial de cortes + SegmentManager
-  models/      VideoInfo, Segment, ExportProfile
-  player/      wrapper libmpv (fase 6)
+  commands/    handlers IPC (#[tauri::command]): ffprobe, jobs, convert, player
+  ffmpeg/      probe, compat, command_builder, runner (progreso), progress
+  jobs/        definición de trabajos (Job::Cut / Job::Remux)
+  models/      VideoInfo, StreamInfo, Segment, ExportProfile
+  player/      placeholder libmpv (Fase 6)
   error.rs     AppError + AppResult (thiserror)
-src/            frontend (TS/HTML/CSS)
-scripts/        fetch-binaries.ps1
+src/           frontend (main.ts, ipc.ts, time.ts, divide.ts, types.ts, styles.css)
+tests/         tests unitarios del frontend (node --test)
+scripts/       fetch-binaries.ps1
 ```
-
-## Estado
-
-Fase 0 (scaffold + estructura + binarios) completada. Próximo: Fase 1
-(analizar video con ffprobe).
