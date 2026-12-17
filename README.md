@@ -6,6 +6,7 @@ Aplicación de escritorio para Windows que corta y reenvuelve video de forma
 ## Funcionalidades
 
 - **Análisis rápido con `ffprobe`**: duración, contenedor, tamaño, pistas (video/audio/subtítulos) y detección de keyframes.
+- **Vista previa híbrida opcional**: panel desplegable (colapsado por defecto para mantener la UI minimalista y carga instantánea) con reproductor HTML5 `<video>` nativo (con audio) y fallback automático a fotogramas con `ffmpeg.exe` para contenedores/códecs no soportados por WebView2; incluye salto por fotograma (`,`/`.`), salto entre keyframes (`Shift+←`/`Shift+→`) y marcado directo de `Inicio` (`I`) y `Fin` (`O`).
 - **Corte sin recodificar (`-c copy`)**: preserva todas las pistas de video, audio y subtítulos, con `-movflags +faststart` en salidas MP4/MOV, desduplicación automática de nombres y ajuste a keyframes en 1 clic.
 - **Unir en 1 video (`-f concat -c copy`)**: recorta los tramos seleccionados y los concatena en un solo archivo sin recodificar (ideal para quitar anuncios o silencios).
 - **Dividir en partes**: divide un archivo en `N` partes iguales o por tamaño máximo en MB con estimación previa y tamaño real al terminar.
@@ -18,7 +19,7 @@ Aplicación de escritorio para Windows que corta y reenvuelve video de forma
 - **Backend:** Rust + Tauri v2 (Tokio async + canal `mpsc` secuencial).
 - **Frontend:** TypeScript + HTML/CSS vanilla (Vite).
 - **Motor:** `ffmpeg.exe` / `ffprobe.exe` empaquetados en `src-tauri/resources/`.
-- **Reproductor (Fase 6, pendiente):** `libmpv` embebido.
+- **Vista previa:** reproductor híbrido ligero (`<video>` vía `assetProtocol` con scope dinámico por archivo + extracción de fotogramas JPEG con FFmpeg).
 
 ## Requisitos
 
@@ -56,12 +57,11 @@ powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 ```
 src-tauri/src/
   commands/    handlers IPC (#[tauri::command]): ffprobe, jobs, convert, player
-  ffmpeg/      probe, compat, command_builder, runner (progreso), progress
-  jobs/        definición de trabajos (Job::Cut / Job::Remux)
+  ffmpeg/      probe, compat, command_builder, runner (progreso), progress, frame
+  jobs/        definición de trabajos (Job::Cut / Job::Merge / Job::Remux)
   models/      VideoInfo, StreamInfo, Segment, ExportProfile
-  player/      placeholder libmpv (Fase 6)
   error.rs     AppError + AppResult (thiserror)
-src/           frontend (main.ts, ipc.ts, time.ts, divide.ts, types.ts, styles.css)
+src/           frontend (main.ts, viewer.ts, preview.ts, ipc.ts, time.ts, divide.ts, types.ts, styles.css)
 tests/         tests unitarios del frontend (node --test)
-scripts/       fetch-binaries.ps1
+scripts/       fetch-binaries.ps1, build-portable.ps1
 ```

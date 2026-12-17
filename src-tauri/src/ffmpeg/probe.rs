@@ -59,6 +59,10 @@ struct FfprobeStream {
     tags: Option<HashMap<String, String>>,
     #[serde(default)]
     disposition: Option<FfprobeDisposition>,
+    #[serde(default)]
+    avg_frame_rate: Option<String>,
+    #[serde(default)]
+    r_frame_rate: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -97,7 +101,7 @@ pub async fn analyze(path: &str, ffprobe_exe: &str) -> AppResult<VideoInfo> {
 /// Mucho más rápido para `remux_preview`, `remux_run` y `cut_segments`, que no
 /// necesitan la lista completa de keyframes.
 pub async fn analyze_metadata(path: &str, ffprobe_exe: &str) -> AppResult<VideoInfo> {
-    let (streams, duration_ms, container) = probe_streams(path, ffprobe_exe).await?;
+    let (streams, duration_ms, container, fps) = probe_streams(path, ffprobe_exe).await?;
     // Tamaño del archivo via std::fs (más fiable que ffprobe format.size).
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(VideoInfo {
@@ -107,16 +111,41 @@ pub async fn analyze_metadata(path: &str, ffprobe_exe: &str) -> AppResult<VideoI
         size_bytes,
         streams,
         keyframes_ms: Vec::new(),
+        fps,
     })
 }
 
 // --- Helpers internos --------------------------------------------------------
 
-/// Consulta 1: streams + formato. Devuelve (streams, duration_ms, container).
+/// Parsea una tasa de frames estilo ffprobe ("30000/1001", "25/1", "60") a f64.
+/// Devuelve `None` para valores vacíos, "0/0", cero o fuera de rango razonable.
+fn parse_frame_rate(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let val = if let Some((num_s, den_s)) = s.split_once('/') {
+        let num: f64 = num_s.parse().ok()?;
+        let den: f64 = den_s.parse().ok()?;
+        if den <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    if val.is_finite() && val > 0.0 && val <= 1000.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Consulta 1: streams + formato. Devuelve (streams, duration_ms, container, fps).
 async fn probe_streams(
     path: &str,
     ffprobe_exe: &str,
-) -> AppResult<(Vec<StreamInfo>, u64, String)> {
+) -> AppResult<(Vec<StreamInfo>, u64, String, Option<f64>)> {
     let out = ffprobe_cmd(ffprobe_exe)
         .args([
             "-v",
@@ -149,6 +178,7 @@ async fn probe_streams(
 
     let container = pick_container_name(parsed.format.format_name.as_deref(), path);
 
+    let mut primary_fps: Option<f64> = None;
     let streams: Vec<StreamInfo> = parsed
         .streams
         .into_iter()
@@ -172,6 +202,10 @@ async fn probe_streams(
             } else {
                 s.codec_name
             };
+            if primary_fps.is_none() && codec_type == "video" && !attached_pic {
+                primary_fps = parse_frame_rate(s.avg_frame_rate.as_deref())
+                    .or_else(|| parse_frame_rate(s.r_frame_rate.as_deref()));
+            }
             StreamInfo {
                 index: s.index,
                 codec_type,
@@ -188,7 +222,7 @@ async fn probe_streams(
         ));
     }
 
-    Ok((streams, duration_ms, container))
+    Ok((streams, duration_ms, container, primary_fps))
 }
 
 /// Elige el nombre de contenedor más representativo: si `format_name` es una
@@ -379,5 +413,16 @@ mod tests {
         assert_eq!(parsed.streams[1].codec_type, "data");
         assert_eq!(parsed.streams[1].codec_name, "");
         assert_eq!(parsed.streams[2].codec_type, "attachment");
+    }
+
+    #[test]
+    fn parse_frame_rate_maneja_fracciones_y_casos_borde() {
+        let ntsc = parse_frame_rate(Some("30000/1001")).unwrap();
+        assert!((ntsc - 29.97).abs() < 0.01);
+        assert_eq!(parse_frame_rate(Some("60/1")), Some(60.0));
+        assert_eq!(parse_frame_rate(Some("24")), Some(24.0));
+        assert_eq!(parse_frame_rate(Some("0/0")), None);
+        assert_eq!(parse_frame_rate(Some("0/1")), None);
+        assert_eq!(parse_frame_rate(None), None);
     }
 }

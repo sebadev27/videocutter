@@ -31,6 +31,9 @@ pub struct AppState {
     /// Handle del escaneo de keyframes activo (si hay uno) para cancelarlo al
     /// cargar otro video y no desperdiciar disco/CPU.
     keyframes_abort: Mutex<Option<AbortHandle>>,
+    /// Handle de la extracción de fotograma activa del visor (modo fallback FFmpeg),
+    /// para abortarla inmediatamente cuando el usuario sigue arrastrando la barra.
+    frame_abort: Mutex<Option<AbortHandle>>,
     /// Generación de cancelación: al incrementarse, mata el ffmpeg activo y
     /// descarta los trabajos pendientes de generaciones anteriores.
     cancel_gen: Arc<AtomicU64>,
@@ -44,6 +47,7 @@ impl AppState {
             worker_tx: Mutex::new(None),
             initial_file: Mutex::new(initial_file),
             keyframes_abort: Mutex::new(None),
+            frame_abort: Mutex::new(None),
             cancel_gen: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
         }
@@ -52,6 +56,15 @@ impl AppState {
     /// Reemplaza el handle del escaneo de keyframes activo, abortando el anterior.
     pub(crate) fn replace_keyframes_task(&self, new_handle: AbortHandle) {
         if let Ok(mut slot) = self.keyframes_abort.lock() {
+            if let Some(prev) = slot.replace(new_handle) {
+                prev.abort();
+            }
+        }
+    }
+
+    /// Reemplaza el handle de extracción de fotograma activo, abortando el anterior.
+    pub(crate) fn replace_frame_task(&self, new_handle: AbortHandle) {
+        if let Ok(mut slot) = self.frame_abort.lock() {
             if let Some(prev) = slot.replace(new_handle) {
                 prev.abort();
             }

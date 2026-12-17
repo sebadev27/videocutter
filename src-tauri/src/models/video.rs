@@ -37,4 +37,7 @@ pub struct VideoInfo {
     /// Posiciones de los keyframes (en ms). Sirven para mostrar al usuario
     /// la precisión real de un corte sin recodificar (Fase 3+).
     pub keyframes_ms: Vec<u64>,
+    /// Fotogramas por segundo del stream de video principal (si existe).
+    #[serde(default)]
+    pub fps: Option<f64>,
 }

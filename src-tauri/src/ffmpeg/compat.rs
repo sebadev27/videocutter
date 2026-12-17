@@ -210,6 +210,7 @@ mod tests {
             size_bytes: 1_000_000,
             streams,
             keyframes_ms: vec![0],
+            fps: Some(30.0),
         }
     }
 

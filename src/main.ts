@@ -35,6 +35,7 @@ import {
   splitDurationIntoSegments,
 } from "./divide";
 import { formatTime, parseTime } from "./time";
+import { createHybridViewer } from "./viewer";
 
 const VIDEO_EXTS = new Set([
   "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v", "wmv", "mpg", "mpeg", "vob", "ogv", "3gp", "mxf",
@@ -82,6 +83,31 @@ const snapKfBtn = document.getElementById("snap-kf-btn") as HTMLButtonElement | 
 const containerSelect = document.getElementById("container-select") as HTMLSelectElement | null;
 const previewModal = document.getElementById("preview-modal");
 const dropEmpty = document.getElementById("drop-empty");
+
+// Visor híbrido desplegable (colapsado por defecto: 0 carga hasta que el usuario lo abre).
+const viewer = createHybridViewer({
+  onMarkStart(ms) {
+    setSegmentInput("start", ms);
+  },
+  onMarkEnd(ms) {
+    setSegmentInput("end", ms);
+  },
+  isModalOpen() {
+    return !!previewModal && !previewModal.classList.contains("hidden");
+  },
+});
+
+function setSegmentInput(id: "start" | "end", ms: number): void {
+  const input = document.getElementById(id) as HTMLInputElement | null;
+  if (!input) return;
+  input.value = formatTime(ms);
+  input.classList.remove("input-flash");
+  // Fuerza reflow para reiniciar el destello visual sutil al marcar repetidamente.
+  void input.offsetWidth;
+  input.classList.add("input-flash");
+  window.setTimeout(() => input.classList.remove("input-flash"), 360);
+  hideFormError();
+}
 openBtn?.addEventListener("click", () => void onOpen());
 convertRevealBtn?.addEventListener("click", () => {
   if (lastConvertOutput) void revealOutput(lastConvertOutput);
@@ -474,6 +500,7 @@ async function loadVideoPath(path: string): Promise<void> {
     updateDivideInput();
     updateDividePreview();
     syncBusyControls();
+    viewer.setVideo(video);
 
     // Escanea keyframes en segundo plano sin bloquear la UI.
     if (hasVideoStream) {
@@ -497,6 +524,7 @@ async function fetchKeyframesInBackground(path: string, gen: number): Promise<vo
     if (gen !== loadGeneration || !video) return;
     video.keyframes_ms = kfs;
     setText("keyframes", String(kfs.length));
+    viewer.updateKeyframes(kfs);
     const last = rows[rows.length - 1];
     if (last) {
       showNearestKeyframe(last);
@@ -1141,6 +1169,7 @@ function hideFormError(): void {
 }
 function resetAfterError(): void {
   video = null;
+  viewer.setVideo(null);
   setHidden("drop-empty", false);
   setHidden("info", true);
   setHidden("segment-form", true);

@@ -51,7 +51,8 @@ pub fn run() {
             commands::jobs::merge_segments,
             commands::convert::remux_preview,
             commands::convert::remux_run,
-            commands::player::player_status,
+            commands::player::allow_preview_file,
+            commands::player::extract_frame,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -52,7 +52,57 @@
       </section>
 
       <section id="segment-form" class="hidden">
-        <h2>Nuevo segmento</h2>
+        <div class="seg-form-header">
+          <h2>Nuevo segmento</h2>
+          <button
+            id="preview-toggle-btn"
+            class="secondary small"
+            type="button"
+            aria-expanded="false"
+            aria-controls="viewer-panel"
+          >
+            ▸ Vista previa
+          </button>
+        </div>
+
+        <div id="viewer-panel" class="viewer-panel hidden">
+          <div class="viewer-stage">
+            <video id="preview-video" class="viewer-media hidden" preload="metadata" playsinline></video>
+            <img id="preview-frame" class="viewer-media hidden" alt="Fotograma del video" />
+            <div id="viewer-overlay" class="viewer-overlay hidden"></div>
+          </div>
+
+          <div class="viewer-scrubber-wrap">
+            <input
+              id="viewer-scrubber"
+              type="range"
+              min="0"
+              max="1"
+              value="0"
+              step="1"
+              aria-label="Posición del video"
+            />
+            <div id="viewer-kf-marks" class="viewer-kf-marks" aria-hidden="true"></div>
+          </div>
+
+          <div class="viewer-controls">
+            <div class="viewer-group">
+              <button id="viewer-play-btn" class="secondary small" type="button" title="Reproducir / Pausar (Espacio)">▶</button>
+              <button id="viewer-mute-btn" class="secondary small" type="button" title="Silenciar">🔊</button>
+              <button id="viewer-prev-kf-btn" class="secondary small" type="button" title="Keyframe anterior (Shift+←)" disabled>⏮ KF</button>
+              <button id="viewer-step-back-btn" class="secondary small" type="button" title="Retroceder 1 fotograma (,)">‹</button>
+              <button id="viewer-step-fwd-btn" class="secondary small" type="button" title="Avanzar 1 fotograma (.)">›</button>
+              <button id="viewer-next-kf-btn" class="secondary small" type="button" title="Keyframe siguiente (Shift+→)" disabled>KF ⏭</button>
+              <span id="viewer-time" class="viewer-time">00:00.000 / 00:00.000</span>
+            </div>
+            <div class="viewer-group">
+              <span id="viewer-mode-badge" class="viewer-badge hidden"></span>
+              <button id="viewer-mark-start-btn" class="secondary small" type="button" title="Usar posición actual como inicio (I)">[ Inicio</button>
+              <button id="viewer-mark-end-btn" class="secondary small" type="button" title="Usar posición actual como fin (O)">Fin ]</button>
+            </div>
+          </div>
+        </div>
+
         <form id="add-segment">
           <label>Inicio
             <input id="start" type="text" placeholder="MM:SS.mmm" autocomplete="off" />

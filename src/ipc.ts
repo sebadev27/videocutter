@@ -81,3 +81,22 @@ export async function remuxRun(
     outputDir: outputDir ?? null,
   });
 }
+
+/** Autoriza el archivo `path` en el assetProtocol de Tauri para reproducirlo en `<video>`. */
+export async function allowPreviewFile(path: string): Promise<void> {
+  await invoke<void>("allow_preview_file", { path });
+}
+
+/** Extrae un fotograma JPEG de `path` en `timeMs` (fallback FFmpeg).
+ *  Devuelve un ArrayBuffer vacío si la petición fue cancelada por otra más reciente. */
+export async function extractFrame(
+  path: string,
+  timeMs: number,
+  maxWidth = 960
+): Promise<ArrayBuffer> {
+  return await invoke<ArrayBuffer>("extract_frame", {
+    path,
+    timeMs: Math.max(0, Math.round(timeMs)),
+    maxWidth,
+  });
+}

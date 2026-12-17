@@ -17,6 +17,7 @@ export interface VideoInfo {
   size_bytes: number;
   streams: StreamInfo[];
   keyframes_ms: number[];
+  fps?: number | null;
 }
 
 export interface Segment {
